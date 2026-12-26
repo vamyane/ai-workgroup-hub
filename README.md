@@ -96,3 +96,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-win-exe.ps1 -OutDir "C:
 ## 许可与商标声明
 
 本项目源代码基于 [MIT License](./LICENSE) 开源。界面中提及或按需从用户本机读取的第三方产品名称与图标，其商标与著作权均归各自权利方所有；本仓库不内置任何未经授权的第三方专有 PNG 图标资源。
+
+<details>
+<summary>支持作者（自愿赞赏）</summary>
+
+AI 工作群完全免费开源，所有功能均无任何限制。如果这个工具对你有帮助，欢迎微信扫码请作者喝杯咖啡；去仓库点个 Star 或提一条建议同样是很棒的支持。
+
+<p align="center">
+  <img src="./public/images/sponsor-wechat.jpg" alt="微信赞赏码" width="220" />
+</p>
+
+</details>
