@@ -1995,6 +1995,8 @@ a.action-btn:visited {
 }
 
 .sponsor-card {
+  position: relative;
+  overflow: hidden;
   width: 100%;
   max-width: 440px;
   padding: 26px 24px 22px;
@@ -2006,6 +2008,126 @@ a.action-btn:visited {
   align-items: center;
   gap: 16px;
   text-align: center;
+}
+
+.sponsor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sponsor-thanks-overlay {
+  position: absolute;
+  inset: 0;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(8px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  cursor: pointer;
+  z-index: 6;
+  animation: sponsorFadeIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.sponsor-thanks-overlay > * {
+  position: relative;
+  z-index: 2;
+}
+
+html[data-theme="dark"] .sponsor-thanks-overlay {
+  background: rgba(22, 25, 34, 0.92);
+}
+
+.sponsor-thanks-overlay.is-leaving {
+  animation: sponsorFadeOut 0.25s ease forwards;
+}
+
+.sponsor-heart-pop {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: rgba(244, 63, 94, 0.12);
+  color: #F43F5E;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: sponsorHeartBeat 0.55s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+.sponsor-thanks-title {
+  position: relative;
+  z-index: 2;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.sponsor-thanks-sub {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  max-width: 340px;
+}
+
+.sponsor-particle {
+  position: absolute;
+  left: 50%;
+  top: 48%;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 0 !important;
+  opacity: 0;
+  animation: sponsorBurst 1.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes sponsorFadeIn {
+  from { opacity: 0; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes sponsorFadeOut {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.97); }
+}
+
+@keyframes sponsorHeartBeat {
+  0% { transform: scale(0.45); opacity: 0; }
+  65% { transform: scale(1.16); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+@keyframes sponsorBurst {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(0.6) rotate(0deg);
+  }
+  70% {
+    opacity: 0.95;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy))) scale(1.15) rotate(var(--rot));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sponsor-thanks-overlay,
+  .sponsor-heart-pop,
+  .sponsor-thanks-overlay.is-leaving {
+    animation: none;
+  }
+  .sponsor-particle {
+    display: none;
+  }
 }
 
 .sponsor-qr {

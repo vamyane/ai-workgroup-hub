@@ -166,6 +166,11 @@
   }
 
   function renderSponsorTab(container) {
+    let sponsored = false;
+    try {
+      sponsored = localStorage.getItem('aihub_sponsored') === '1';
+    } catch (_e) {}
+
     container.innerHTML = `
       <div class="hub-pane-head">
         <div>
@@ -174,13 +179,69 @@
         </div>
       </div>
       <div class="hub-pane-body sponsor-pane-body">
-        <div class="sponsor-card">
+        <div class="sponsor-card" id="sponsorCard">
           <img src="/images/sponsor-wechat.jpg" alt="微信赞赏码" class="sponsor-qr" />
           <p class="sponsor-note">如果这个工具对你有帮助，欢迎微信扫码请作者喝杯咖啡。<br/>完全自愿，去 GitHub 点个 Star 或提一条建议同样是很棒的支持。</p>
-          <a href="https://github.com/vamyane/ai-workgroup-hub" target="_blank" rel="noopener noreferrer" class="ghost-btn btn-sm">打开 GitHub 仓库</a>
+          <div class="sponsor-actions">
+            <button type="button" id="btnSponsorDone" class="primary-btn btn-sm sponsor-thanks-btn">${sponsored ? '感谢支持' : '我已赞赏'}</button>
+            <a href="https://github.com/vamyane/ai-workgroup-hub" target="_blank" rel="noopener noreferrer" class="ghost-btn btn-sm">打开 GitHub 仓库</a>
+          </div>
         </div>
       </div>
     `;
+
+    const btn = container.querySelector('#btnSponsorDone');
+    const card = container.querySelector('#sponsorCard');
+    if (!btn || !card) return;
+
+    let dismissTimer = null;
+    btn.addEventListener('click', () => {
+      try {
+        localStorage.setItem('aihub_sponsored', '1');
+      } catch (_e) {}
+      btn.textContent = '感谢支持';
+
+      const prev = card.querySelector('.sponsor-thanks-overlay');
+      if (prev) prev.remove();
+      card.querySelectorAll('.sponsor-particle').forEach((el) => el.remove());
+      if (dismissTimer) clearTimeout(dismissTimer);
+
+      const overlay = document.createElement('div');
+      overlay.className = 'sponsor-thanks-overlay';
+      overlay.innerHTML = `
+        <div class="sponsor-heart-pop" aria-hidden="true">
+          <svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
+        </div>
+        <div class="sponsor-thanks-title">感谢您的赞赏！</div>
+        <div class="sponsor-thanks-sub">谢谢请作者喝咖啡，您的鼓励让项目能一直打磨下去。</div>
+      `;
+      const hideOverlay = () => {
+        if (!overlay.parentNode) return;
+        overlay.classList.add('is-leaving');
+        setTimeout(() => overlay.remove(), 260);
+      };
+      overlay.addEventListener('click', hideOverlay);
+      card.appendChild(overlay);
+
+      // Gentle radial confetti/sparkle burst rendered behind overlay text
+      const palette = ['#F59E0B', '#FB7185', '#38BDF8', '#34D399', '#A78BFA', '#FBBF24'];
+      const count = 18;
+      for (let i = 0; i < count; i++) {
+        const dot = document.createElement('span');
+        dot.className = 'sponsor-particle';
+        const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.25;
+        const dist = 78 + Math.random() * 72;
+        const dx = Math.cos(angle) * dist;
+        const dy = Math.sin(angle) * dist - 18;
+        dot.style.setProperty('--dx', `${dx.toFixed(1)}px`);
+        dot.style.setProperty('--dy', `${dy.toFixed(1)}px`);
+        dot.style.setProperty('--rot', `${Math.round(Math.random() * 240 - 120)}deg`);
+        dot.style.background = palette[i % palette.length];
+        dot.style.animationDelay = `${(i % 5) * 28}ms`;
+        overlay.appendChild(dot);
+      }
+      dismissTimer = setTimeout(hideOverlay, 3200);
+    });
   }
 
   async function open(opts = {}) {
