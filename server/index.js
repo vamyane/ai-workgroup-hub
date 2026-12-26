@@ -1,0 +1,684 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { AgentsManager, USER_ICONS_DIR, RECOMMENDED_ROLE_PRESETS } = require('./agents-registry');
+const { EXTRACTED_ICONS_DIR } = require('./icon-extractor');
+const { fetchModels, fetchFaviconForUrl, API_PROVIDER_PRESETS } = require('./openai-runner');
+const { HubStore } = require('./store');
+const { RunnerPool } = require('./acp-pool');
+const { GroupRouter } = require('./group-router');
+const { BrowserRegistry } = require('./browser-registry');
+const { UsageLedger } = require('./usage-ledger');
+const { WorkflowModsStore, instantiateGroupFromMod } = require('./workflow-mods');
+
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 32 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    let exceeded = false;
+    req.on('data', (chunk) => {
+      if (exceeded) return;
+      raw += chunk.toString('utf8');
+      if (raw.length > maxBytes) {
+        exceeded = true;
+        reject(new Error('文件或图片体积过大，请控制在 20 MB 以内'));
+      }
+    });
+    req.on('end', () => {
+      if (exceeded) return;
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (_e) {
+        reject(new Error('无效的 JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function createHubServer() {
+  const agentsManager = new AgentsManager();
+  // Silently warm up full async local scan in background so Settings opens instantly
+  setTimeout(() => {
+    agentsManager.refreshLocalScanAsync(false).catch(() => {});
+  }, 1200);
+  const enabledAgents = agentsManager.getEnabledAgents();
+  const store = new HubStore(enabledAgents);
+  const dataDir = process.env.AI_HUB_DATA_DIR || path.join(__dirname, '..', 'data');
+  const browserRegistry = new BrowserRegistry(dataDir);
+  const usageLedger = new UsageLedger(dataDir);
+  const modsStore = new WorkflowModsStore(dataDir);
+  const sseClients = new Set();
+  const mcpToken = crypto.randomBytes(18).toString('hex');
+
+  function broadcast(event, data) {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(payload);
+      } catch (_e) {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  const pool = new RunnerPool(new Map(enabledAgents.map((a) => [a.id, a])), dataDir, {
+    browserRegistry,
+    onActivity: (status) => broadcast('agent_activity', status),
+  });
+
+  const router = new GroupRouter({
+    agents: enabledAgents,
+    store,
+    pool,
+    usageLedger,
+    broadcast,
+  });
+
+  function refreshAgentsLive() {
+    const nextEnabled = agentsManager.getEnabledAgents();
+    pool.updateAgents(nextEnabled);
+    router.updateAgents(nextEnabled);
+    store.syncWithAgents(nextEnabled);
+    broadcast('agents_changed', {
+      agents: agentsManager.getPublicEnabledAgents(),
+      ...store.getPublicSnapshot(),
+    });
+  }
+
+  function serveSafeFile(res, baseDir, rel) {
+    const safePath = path.normalize(path.join(baseDir, rel));
+    if (!safePath.startsWith(baseDir) || !fs.existsSync(safePath) || fs.statSync(safePath).isDirectory()) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+    const ext = path.extname(safePath).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
+    fs.createReadStream(safePath).pipe(res);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const urlObj = new URL(req.url, 'http://127.0.0.1');
+      const pathname = urlObj.pathname;
+
+      if (req.method === 'GET' && pathname === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        });
+        res.write('event: connected\ndata: {"ok":true}\n\n');
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/bootstrap') {
+        const running = {};
+        for (const conv of store.state.conversations) {
+          const r = router.isRunning(conv.id);
+          if (r) running[conv.id] = r;
+        }
+        return sendJson(res, 200, {
+          agents: agentsManager.getPublicEnabledAgents(),
+          onboardingDone: agentsManager.isOnboardingDone(),
+          status: pool.getStatusSnapshot(),
+          usageSummary: usageLedger.getSummary(),
+          browserState: browserRegistry.getPublicState(false),
+          apiPresets: API_PROVIDER_PRESETS,
+          ...store.getPublicSnapshot(),
+          running,
+        });
+      }
+
+      // Agent management & local scan (cached instant read; explicit rescan refreshes cache)
+      if (req.method === 'GET' && pathname === '/api/agents/manage') {
+        return sendJson(res, 200, agentsManager.getManagementSnapshotCached());
+      }
+
+      if (req.method === 'GET' && pathname === '/api/agents/scan-local') {
+        const snap = await agentsManager.refreshLocalScanAsync(false);
+        return sendJson(res, 200, snap);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents/test') {
+        const body = await readJsonBody(req);
+        const result = await agentsManager.testConnection(body);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/openai/models') {
+        const body = await readJsonBody(req);
+        const { decryptSecret } = require('./secret-vault');
+        const existing = body.agentId ? agentsManager.getAgentById(body.agentId) : null;
+        const rawKey = String(body.apiKey || '').trim();
+        const key = rawKey && !rawKey.includes('****') ? rawKey : decryptSecret(existing?.apiKey || '');
+        const models = await fetchModels(body.baseUrl, key);
+        return sendJson(res, 200, { models });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/openai/presets') {
+        return sendJson(res, 200, { presets: API_PROVIDER_PRESETS });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents/fetch-favicon') {
+        const body = await readJsonBody(req);
+        const iconUrl = await fetchFaviconForUrl(body.baseUrl, body.agentId || 'api');
+        if (!iconUrl) return sendJson(res, 200, { ok: false, iconUrl: null });
+        return sendJson(res, 200, { ok: true, iconUrl });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/status') {
+        return sendJson(res, 200, pool.getStatusSnapshot());
+      }
+
+      if (req.method === 'GET' && pathname === '/api/browsers') {
+        const refresh = urlObj.searchParams.get('refresh') === '1';
+        return sendJson(res, 200, browserRegistry.getPublicState(refresh));
+      }
+
+      if (req.method === 'POST' && pathname === '/api/browsers/settings') {
+        const body = await readJsonBody(req);
+        const next = browserRegistry.updateSettings(body);
+        return sendJson(res, 200, { ok: true, ...next });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/browsers/visibility') {
+        const body = await readJsonBody(req);
+        const port = Number(body.port) || (browserRegistry.resolveBrowserForAgent(body.agentId || 'gemini') || {}).port || 9229;
+        const ok = await browserRegistry.setBrowserWindowVisible(port, Boolean(body.show));
+        return sendJson(res, 200, { ok, port });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/usage/summary') {
+        return sendJson(res, 200, usageLedger.getSummary());
+      }
+
+      if (req.method === 'POST' && pathname === '/api/usage/budget') {
+        const body = await readJsonBody(req);
+        const summary = usageLedger.updateBudgets(body);
+        broadcast('usage_updated', summary);
+        return sendJson(res, 200, { ok: true, summary });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/mods') {
+        return sendJson(res, 200, { mods: modsStore.listAll(agentsManager.getEnabledAgents()) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mods/import') {
+        const body = await readJsonBody(req);
+        const mod = modsStore.importMod(body.mod || body);
+        return sendJson(res, 200, { ok: true, mod, mods: modsStore.listAll(agentsManager.getEnabledAgents()) });
+      }
+
+      const modDelMatch = pathname.match(/^\/api\/mods\/([^/]+)$/);
+      if (modDelMatch && req.method === 'DELETE') {
+        const ok = modsStore.deleteMod(decodeURIComponent(modDelMatch[1]));
+        return sendJson(res, 200, { ok, mods: modsStore.listAll(agentsManager.getEnabledAgents()) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/mods/create-group') {
+        const body = await readJsonBody(req);
+        const mod = modsStore.getById(body.modId) || body.mod;
+        if (!mod) return sendJson(res, 404, { error: '未找到该协作模板' });
+        const grpPayload = instantiateGroupFromMod({
+          mod,
+          slotAssignments: body.slotAssignments || {},
+          customName: body.name,
+          customSlots: body.slots,
+          customRule: body.groupRule,
+          parallelMode: body.parallelMode,
+          workspaceDir: body.workspaceDir || store.state.unifiedRootDir,
+          agents: agentsManager.getEnabledAgents(),
+        });
+        const conv = store.createGroup(grpPayload);
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents/icon') {
+        const body = await readJsonBody(req);
+        const iconUrl = agentsManager.saveUploadedIcon(body.data || body.filePath);
+        return sendJson(res, 200, { ok: true, iconUrl });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents/extract-icon') {
+        const body = await readJsonBody(req);
+        const iconUrl = agentsManager.extractIconFromLocalApp(body.filePath, body.agentId);
+        return sendJson(res, 200, { ok: true, iconUrl });
+      }
+
+      // Internal protected MCP group-chat bridge endpoints
+      if (pathname.startsWith('/api/mcp/group/')) {
+        const hdrToken = String(req.headers['x-hub-mcp-token'] || '');
+        if (!hdrToken || hdrToken !== mcpToken) {
+          return sendJson(res, 403, { error: 'MCP 鉴权失败' });
+        }
+        if (req.method === 'GET' && pathname === '/api/mcp/group/members') {
+          const convId = urlObj.searchParams.get('convId') || '';
+          return sendJson(res, 200, router.listGroupMembersForMcp(convId));
+        }
+        if (req.method === 'GET' && pathname === '/api/mcp/group/messages') {
+          const convId = urlObj.searchParams.get('convId') || '';
+          const limit = Number(urlObj.searchParams.get('limit')) || 15;
+          return sendJson(res, 200, router.readGroupMessagesForMcp(convId, limit));
+        }
+        if (req.method === 'POST' && pathname === '/api/mcp/group/post') {
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, router.handleMcpPost(body));
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents/save') {
+        const body = await readJsonBody(req);
+        const saved = agentsManager.upsertAgent(body);
+        pool.evictAgent(saved.id);
+        refreshAgentsLive();
+        return sendJson(res, 200, { ok: true, agent: saved, manage: agentsManager.getManagementSnapshotCached() });
+      }
+
+      // Live model & thinking-effort capabilities
+      const capMatch = pathname.match(/^\/api\/agents\/([^/]+)\/capabilities$/);
+      if (capMatch && req.method === 'GET') {
+        const agentId = decodeURIComponent(capMatch[1]);
+        const cwd = urlObj.searchParams.get('cwd') || store.state.unifiedRootDir;
+        const caps = await pool.probeCapabilities(agentId, cwd);
+        return sendJson(res, 200, caps);
+      }
+
+      const setMatch = pathname.match(/^\/api\/agents\/([^/]+)\/settings$/);
+      if (setMatch && req.method === 'POST') {
+        const agentId = decodeURIComponent(setMatch[1]);
+        const body = await readJsonBody(req);
+        const ag = agentsManager.updateAgentSettings(agentId, {
+          defaultModel: body.model,
+          defaultEffort: body.effort,
+          defaultWebMode: body.webMode,
+        });
+        if (!ag) return sendJson(res, 404, { error: '未找到该 AI' });
+        await pool.applyLiveSetting(agentId, { model: body.model, effort: body.effort, webMode: body.webMode });
+        broadcast('agents_changed', {
+          agents: agentsManager.getPublicEnabledAgents(),
+          ...store.getPublicSnapshot(),
+        });
+        return sendJson(res, 200, { ok: true, agent: ag });
+      }
+
+      const authMatch = pathname.match(/^\/api\/agents\/([^/]+)\/authenticate$/);
+      if (authMatch && req.method === 'POST') {
+        const agentId = decodeURIComponent(authMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await pool.authenticateAgent(
+          agentId,
+          body.methodId || 'internal',
+          store.state.unifiedRootDir
+        );
+        return sendJson(res, 200, result);
+      }
+
+      const renameMatch = pathname.match(/^\/api\/agents\/([^/]+)\/rename$/);
+      if (renameMatch && req.method === 'POST') {
+        const agentId = decodeURIComponent(renameMatch[1]);
+        const body = await readJsonBody(req);
+        const ag = agentsManager.renameAgent(agentId, body.name);
+        pool.evictAgent(agentId);
+        router.resetAgentPrimed(agentId);
+        refreshAgentsLive();
+        return sendJson(res, 200, { ok: true, agent: ag });
+      }
+
+      const pinMatch = pathname.match(/^\/api\/agents\/([^/]+)\/pin$/);
+      if (pinMatch && req.method === 'POST') {
+        const agentId = decodeURIComponent(pinMatch[1]);
+        const ag = agentsManager.togglePinAgent(agentId);
+        refreshAgentsLive();
+        return sendJson(res, 200, { ok: true, agent: ag });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/personas/preset') {
+        const body = await readJsonBody(req);
+        const snap =
+          body.action === 'apply_recommended'
+            ? store.applyRecommendedPersonas(RECOMMENDED_ROLE_PRESETS, agentsManager.getEnabledAgents())
+            : store.clearAllPersonas();
+        router.resetAllPrimed();
+        broadcast('agents_changed', {
+          agents: agentsManager.getPublicEnabledAgents(),
+          ...snap,
+        });
+        return sendJson(res, 200, { ok: true, ...snap });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/onboarding/complete') {
+        const body = await readJsonBody(req);
+        agentsManager.completeOnboarding(body.agents || []);
+        const nextEnabled = agentsManager.getEnabledAgents();
+        if (body.unifiedRootDir) {
+          store.setUnifiedRoot(body.unifiedRootDir, nextEnabled);
+        }
+        store.syncWithAgents(nextEnabled);
+        if (body.applyRecommendedRoles) {
+          store.applyRecommendedPersonas(RECOMMENDED_ROLE_PRESETS, nextEnabled);
+        } else {
+          store.clearAllPersonas();
+        }
+        pool.updateAgents(nextEnabled);
+        router.updateAgents(nextEnabled);
+        router.resetAllPrimed();
+        const snap = store.getPublicSnapshot();
+        broadcast('agents_changed', {
+          agents: agentsManager.getPublicEnabledAgents(),
+          onboardingDone: true,
+          ...snap,
+        });
+        return sendJson(res, 200, { ok: true, onboardingDone: true, ...snap });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/workspace-image') {
+        const convId = urlObj.searchParams.get('convId') || '';
+        const relFile = urlObj.searchParams.get('file') || '';
+        const conv = store.getConversation(convId);
+        const baseDir = path.resolve((conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir);
+        const rootDir = path.resolve(store.state.unifiedRootDir || baseDir);
+        const candidate = path.resolve(baseDir, relFile);
+        const allowed = candidate.startsWith(baseDir) || candidate.startsWith(rootDir);
+        const ext = path.extname(candidate).toLowerCase();
+        if (!allowed || !['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext) || !fs.existsSync(candidate)) {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'image/png', 'Cache-Control': 'no-cache' });
+        fs.createReadStream(candidate).pipe(res);
+        return;
+      }
+
+      const cloneMatch = pathname.match(/^\/api\/agents\/([^/]+)\/clone$/);
+      if (cloneMatch && req.method === 'POST') {
+        const agentId = decodeURIComponent(cloneMatch[1]);
+        const body = await readJsonBody(req);
+        const cloned = agentsManager.cloneAgent(agentId, body.name);
+        refreshAgentsLive();
+        return sendJson(res, 200, { ok: true, agent: cloned, manage: agentsManager.getManagementSnapshotCached() });
+      }
+
+      const agentDelMatch = pathname.match(/^\/api\/agents\/([^/]+)$/);
+      if (agentDelMatch && req.method === 'DELETE') {
+        const agentId = decodeURIComponent(agentDelMatch[1]);
+        pool.evictAgent(agentId);
+        const ok = agentsManager.deleteAgent(agentId);
+        if (!ok) return sendJson(res, 404, { error: '未找到该 AI' });
+        refreshAgentsLive();
+        return sendJson(res, 200, { ok: true, manage: agentsManager.getManagementSnapshotCached() });
+      }
+
+      // Unified AI root folder setup
+      if (req.method === 'POST' && pathname === '/api/workspace/unified-root') {
+        const body = await readJsonBody(req);
+        const snap = store.setUnifiedRoot(body.rootDir, agentsManager.getEnabledAgents());
+        broadcast('agents_changed', {
+          agents: agentsManager.getPublicEnabledAgents(),
+          ...snap,
+        });
+        return sendJson(res, 200, { ok: true, ...snap });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/theme') {
+        const body = await readJsonBody(req);
+        store.setTheme(body.theme);
+        return sendJson(res, 200, { ok: true, theme: store.state.theme });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/persona') {
+        const body = await readJsonBody(req);
+        if (!body.agentId) return sendJson(res, 400, { error: '缺少 agentId' });
+        store.setPersona(body.agentId, body.persona);
+        return sendJson(res, 200, { ok: true, personas: store.state.personas });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/groups') {
+        const body = await readJsonBody(req);
+        const conv = store.createGroup(body);
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const groupMatch = pathname.match(/^\/api\/groups\/([^/]+)$/);
+      if (groupMatch && req.method === 'PUT') {
+        const convId = decodeURIComponent(groupMatch[1]);
+        const body = await readJsonBody(req);
+        const conv = store.updateGroup(convId, body);
+        if (!conv) return sendJson(res, 404, { error: '未找到该群聊' });
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+      if (groupMatch && req.method === 'DELETE') {
+        const convId = decodeURIComponent(groupMatch[1]);
+        router.resetConversation(convId);
+        const ok = store.deleteGroup(convId);
+        if (!ok) return sendJson(res, 404, { error: '无法删除该会话' });
+        broadcast('conv_deleted', { convId });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const wsMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/workspace$/);
+      if (wsMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(wsMatch[1]);
+        const body = await readJsonBody(req);
+        router.resetConversation(convId);
+        const conv = store.setWorkspace(convId, body.workspaceDir);
+        if (!conv) return sendJson(res, 400, { error: '目录无效' });
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const clearMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/clear$/);
+      if (clearMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(clearMatch[1]);
+        router.resetConversation(convId);
+        const conv = store.clearMessages(convId);
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const stopMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/stop$/);
+      if (stopMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(stopMatch[1]);
+        router.stopConversation(convId);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const parallelMatch = pathname.match(/^\/api\/groups\/([^/]+)\/parallel$/);
+      if (parallelMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(parallelMatch[1]);
+        const body = await readJsonBody(req);
+        const conv = store.updateGroup(convId, { parallelMode: Boolean(body.parallelMode) });
+        if (!conv) return sendJson(res, 404, { error: '未找到该群聊' });
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const newTopicMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/new-topic$/);
+      if (newTopicMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(newTopicMatch[1]);
+        const body = await readJsonBody(req);
+        router.resetConversation(convId);
+        const divider = store.insertTopicDivider(convId, body.title);
+        if (!divider) return sendJson(res, 404, { error: '会话不存在' });
+        broadcast('message_added', { convId, message: divider });
+        return sendJson(res, 200, { ok: true, divider });
+      }
+
+      const renTopicMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/topics\/([^/]+)\/rename$/);
+      if (renTopicMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(renTopicMatch[1]);
+        const tid = decodeURIComponent(renTopicMatch[2]);
+        const body = await readJsonBody(req);
+        const t = store.renameTopicDivider(convId, tid, body.title);
+        if (!t) return sendJson(res, 404, { error: '未找到该话题' });
+        broadcast('message_updated', { convId, msgId: tid, patch: t });
+        return sendJson(res, 200, { ok: true, topic: t });
+      }
+
+      const exportMdMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/export-md$/);
+      if (exportMdMatch && req.method === 'GET') {
+        const convId = decodeURIComponent(exportMdMatch[1]);
+        const topicId = urlObj.searchParams.get('topicId') || '';
+        const out = store.exportConversationMarkdown(convId, topicId);
+        if (!out) return sendJson(res, 404, { error: '会话不存在' });
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(out.filename)}`,
+        });
+        res.end(out.content);
+        return;
+      }
+
+      const attMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/attachments$/);
+      if (attMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(attMatch[1]);
+        const body = await readJsonBody(req);
+        const conv = store.getConversation(convId);
+        const baseDir = (conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir;
+        const attDir = path.join(baseDir, '.attachments');
+        if (!fs.existsSync(attDir)) fs.mkdirSync(attDir, { recursive: true });
+        const rawData = String(body.dataUrl || '');
+        const m = rawData.match(/^data:([^;]+);base64,(.+)$/);
+        if (!m) return sendJson(res, 400, { error: '附件格式无效' });
+        const mime = m[1];
+        const safeName = String(body.name || 'file').replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, '_').slice(0, 60);
+        const filename = `${Date.now()}_${safeName}`;
+        const absPath = path.join(attDir, filename);
+        fs.writeFileSync(absPath, Buffer.from(m[2], 'base64'));
+        return sendJson(res, 200, {
+          ok: true,
+          attachment: {
+            name: body.name || filename,
+            relPath: `.attachments/${filename}`,
+            absPath,
+            mime,
+            isImage: /^image\//i.test(mime),
+          },
+        });
+      }
+
+      const msgMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/messages$/);
+      if (msgMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(msgMatch[1]);
+        const body = await readJsonBody(req);
+        if (router.isRunning(convId)) {
+          return sendJson(res, 409, { error: '当前对话正在执行中，可点击上方「立即停止」打断后再发。' });
+        }
+        router.handleUserMessage(convId, body.text, body.attachments || [], { bypassBudget: Boolean(body.bypassBudget) }).catch((err) => {
+          console.error('[handleUserMessage error]', err);
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/extracted-icons/')) {
+        return serveSafeFile(res, EXTRACTED_ICONS_DIR, pathname.slice('/extracted-icons/'.length));
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/user-icons/')) {
+        return serveSafeFile(res, USER_ICONS_DIR, pathname.slice('/user-icons/'.length));
+      }
+
+      if (req.method === 'GET') {
+        const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+        return serveSafeFile(res, PUBLIC_DIR, rel);
+      }
+
+      sendJson(res, 404, { error: '未知接口' });
+    } catch (err) {
+      sendJson(res, 500, { error: err.message || '服务器内部错误' });
+    }
+  });
+
+  return {
+    server,
+    store,
+    setHubUrl(hubUrl) {
+      pool.setMcpBridge({ hubUrl, mcpToken });
+    },
+    dispose() {
+      pool.disposeAll();
+      for (const client of sseClients) {
+        try {
+          client.end();
+        } catch (_e) {}
+      }
+      sseClients.clear();
+      try {
+        server.close();
+      } catch (_e) {}
+    },
+  };
+}
+
+function startHubServer(port = Number(process.env.AI_HUB_PORT) || 17880, host = '127.0.0.1') {
+  const hub = createHubServer();
+  return new Promise((resolve, reject) => {
+    hub.server.once('error', reject);
+    hub.server.listen(port, host, () => {
+      const addr = hub.server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      const url = `http://${host}:${actualPort}`;
+      hub.setHubUrl(url);
+      resolve({ ...hub, port: actualPort, url });
+    });
+  });
+}
+
+if (require.main === module) {
+  startHubServer()
+    .then(({ url, dispose }) => {
+      console.log(`AI 工作群服务已启动: ${url}`);
+      process.on('SIGINT', () => {
+        dispose();
+        process.exit(0);
+      });
+      process.on('SIGTERM', () => {
+        dispose();
+        process.exit(0);
+      });
+    })
+    .catch((err) => {
+      console.error('启动失败:', err);
+      process.exit(1);
+    });
+}
+
+module.exports = { createHubServer, startHubServer };

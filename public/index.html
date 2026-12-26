@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI 工作群</title>
+  <link rel="icon" href="/icons/app-icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- 顶部极简标题栏 -->
+  <div class="win11-titlebar">
+    <div class="titlebar-brand">
+      <img src="/icons/app-icon.png" alt="AI 工作群" class="titlebar-icon" />
+      <span class="titlebar-name">AI 工作群</span>
+    </div>
+
+    <div id="globalActiveBar" class="global-active-bar is-idle"></div>
+
+    <div class="titlebar-controls">
+      <button id="btnThemeToggle" class="icon-ghost-btn" type="button" title="切换深浅色外观" aria-label="切换深浅色外观">
+        <svg id="themeIconMoon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+        <svg id="themeIconSun" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+      <button id="btnSettingsHub" class="icon-ghost-btn has-label" type="button" title="打开设置（AI 成员、协作模板、浏览器、用量与外观）">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+        <span>设置</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- 主工作区 -->
+  <div class="app-shell">
+    <!-- 左侧会话栏 -->
+    <aside class="sidebar">
+      <div class="sidebar-top-actions">
+        <button id="btnNewGroup" class="primary-create-btn" type="button">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          <span>新建群聊</span>
+        </button>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div id="groupSectionHeader" class="nav-section-label nav-section-toggle" title="点击折叠或展开群聊">
+          <span>工作群聊</span>
+          <span class="sec-chevron">▾</span>
+        </div>
+        <div id="groupList" class="conv-list"></div>
+
+        <div id="dmSectionHeader" class="nav-section-label nav-section-toggle" title="右键成员可改名、置顶或隐藏">
+          <span>AI 成员</span>
+          <span class="sec-chevron">▾</span>
+        </div>
+        <div id="dmList" class="conv-list"></div>
+      </div>
+    </aside>
+
+    <div id="sidebarResizer" class="sidebar-resizer" title="左右拖动调整侧栏宽度（双击恢复默认）"></div>
+
+    <!-- 右侧聊天画布 -->
+    <main class="chat-pane">
+      <header class="chat-header">
+        <div class="chat-header-left">
+          <div id="headerAvatar" class="header-avatar-slot"></div>
+          <div class="chat-header-info">
+            <div class="chat-title-row">
+              <h1 id="chatTitle" class="chat-title">加载中...</h1>
+              <span id="chatLeaderTag" class="role-pill hidden"></span>
+            </div>
+            <div id="chatSubtitle" class="chat-subtitle">准备就绪</div>
+          </div>
+        </div>
+        <div class="chat-header-actions">
+          <button id="btnTopics" class="icon-ghost-btn has-label" type="button" title="话题目录与搜索导出">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h14"/></svg>
+            <span>话题</span>
+          </button>
+          <button id="btnChatMenu" class="icon-ghost-btn" type="button" title="会话设置（工作目录、群成员、清空记录）" aria-label="会话设置">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div id="runningBanner" class="running-banner hidden">
+        <div class="running-dot"></div>
+        <span id="runningText">正在处理...</span>
+        <button id="btnStopRun" class="stop-btn" type="button">停止</button>
+      </div>
+
+      <section id="messageStream" class="message-stream"></section>
+
+      <footer class="composer-area" id="composerArea">
+        <div id="atPopup" class="at-popup hidden"></div>
+
+        <div class="composer-card">
+          <!-- 单行融合工具栏：左侧为模型/思考强度或 @成员，右侧紧贴附件与新话题 -->
+          <div class="composer-bar" id="composerBar">
+            <div class="composer-bar-left">
+              <div id="mentionBar" class="mention-bar hidden">
+                <div id="mentionPills" class="mention-pills"></div>
+              </div>
+
+              <div id="dmControlBar" class="dm-control-bar hidden">
+                <div id="webModeCtrlWrap" class="dm-ctrl-group hidden">
+                  <label for="selLiveWebMode" class="dm-ctrl-label">模式</label>
+                  <select id="selLiveWebMode" class="dm-ctrl-select"></select>
+                </div>
+                <div class="dm-ctrl-group">
+                  <label for="selLiveModel" class="dm-ctrl-label">模型</label>
+                  <select id="selLiveModel" class="dm-ctrl-select"></select>
+                </div>
+                <div id="effortCtrlWrap" class="dm-ctrl-group">
+                  <label for="selLiveEffort" class="dm-ctrl-label" id="lblLiveEffort">思考</label>
+                  <select id="selLiveEffort" class="dm-ctrl-select"></select>
+                </div>
+              </div>
+            </div>
+
+            <div class="composer-bar-right">
+              <label id="parallelToggleWrap" class="parallel-toggle hidden" title="开启后多位成员会同时回答，不用排队等待">
+                <input type="checkbox" id="chkParallelMode" />
+                <span>并行</span>
+              </label>
+              <button type="button" id="btnAddAttachment" class="tool-inline-btn" title="添加图片或文件（也支持直接粘贴截图或拖入）">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                <span>附件</span>
+              </button>
+              <input type="file" id="chatFileInput" class="hidden" multiple />
+              <button type="button" id="btnNewTopic" class="tool-inline-btn" title="开启新话题并重置上下文，历史记录仍完整保留">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                <span>新话题</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="attachmentBar" class="attachment-bar hidden"></div>
+
+          <div class="composer-row">
+            <textarea
+              id="msgInput"
+              class="msg-input"
+              rows="2"
+              placeholder="输入消息，支持粘贴截图或拖入文件（Enter 发送，Shift+Enter 换行）"
+            ></textarea>
+            <button id="btnSend" class="send-btn" type="button" title="发送 (Enter)">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg>
+            </button>
+          </div>
+        </div>
+      </footer>
+    </main>
+
+    <aside id="topicsDrawer" class="topics-drawer hidden"></aside>
+  </div>
+
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div id="modalBox" class="modal-box" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <script src="/markdown-lite.js"></script>
+  <script src="/avatar-helper.js"></script>
+  <script src="/modals.js"></script>
+  <script src="/agents-modal.js"></script>
+  <script src="/sidebar-menu.js"></script>
+  <script src="/onboarding-modal.js"></script>
+  <script src="/attachments.js"></script>
+  <script src="/status-indicators.js"></script>
+  <script src="/browser-settings-modal.js"></script>
+  <script src="/usage-modal.js"></script>
+  <script src="/topics-drawer.js"></script>
+  <script src="/mods-modal.js"></script>
+  <script src="/chat-header-menu.js"></script>
+  <script src="/settings-hub-modal.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

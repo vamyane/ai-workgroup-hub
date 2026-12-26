@@ -1,0 +1,53 @@
+{
+  "name": "ai-workgroup-hub",
+  "version": "2.4.0",
+  "description": "Local-first multi-AI group chat desktop hub (ACP / MCP / Web / OpenAI-compatible APIs) for Windows",
+  "main": "electron/main.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vamyane/ai-workgroup-hub.git"
+  },
+  "homepage": "https://github.com/vamyane/ai-workgroup-hub#readme",
+  "bugs": {
+    "url": "https://github.com/vamyane/ai-workgroup-hub/issues"
+  },
+  "scripts": {
+    "start": "electron .",
+    "web": "node server/index.js",
+    "dist": "electron-builder --win"
+  },
+  "keywords": [
+    "ai-agents",
+    "multi-agent",
+    "group-chat",
+    "acp",
+    "mcp",
+    "cli-orchestrator",
+    "electron",
+    "windows",
+    "local-first"
+  ],
+  "build": {
+    "appId": "com.local.ai-workgroup-hub",
+    "productName": "AIWorkgroupHub",
+    "files": [
+      "electron/**/*",
+      "server/**/*",
+      "public/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "assets/icon.ico"
+    }
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
+  }
+}

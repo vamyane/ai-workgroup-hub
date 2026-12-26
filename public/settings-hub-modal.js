@@ -1,0 +1,243 @@
+(function () {
+  'use strict';
+
+  const backdrop = document.getElementById('modalBackdrop');
+  const box = document.getElementById('modalBox');
+  const { escapeHtml } = window.MarkdownLite;
+
+  const ICONS = {
+    agents:
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7" r="4"/><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/><path d="M21 21v-2a4 4 0 0 0-3-3.85"/></svg>',
+    mods:
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>',
+    browsers:
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>',
+    usage:
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20v-6"/></svg>',
+    general:
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>',
+    close:
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+  };
+
+  const TABS = [
+    { id: 'agents', label: 'AI 成员', icon: ICONS.agents },
+    { id: 'mods', label: '协作模板', icon: ICONS.mods },
+    { id: 'browsers', label: '浏览器', icon: ICONS.browsers },
+    { id: 'usage', label: '用量与预算', icon: ICONS.usage },
+    { id: 'general', label: '外观与通用', icon: ICONS.general },
+  ];
+
+  async function apiJson(url, method = 'GET', body = null) {
+    const opts = { method, headers: {} };
+    if (body !== null) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(url, opts);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '操作失败');
+    return data;
+  }
+
+  function close() {
+    backdrop.classList.add('hidden');
+    box.classList.remove('modal-wide', 'modal-settings-hub');
+    box.innerHTML = '';
+  }
+
+  function renderGeneralTab(container, opts) {
+    const theme = (opts.getTheme && opts.getTheme()) || 'light';
+    const rootDir = (opts.getUnifiedRoot && opts.getUnifiedRoot()) || '';
+    const hasPicker = Boolean(window.desktopBridge && window.desktopBridge.pickDirectory);
+
+    container.innerHTML = `
+      <div class="hub-pane-head">
+        <div>
+          <h2 class="hub-pane-title">外观与通用</h2>
+          <p class="hub-pane-desc">切换界面主题、默认工作目录与初始化设置。</p>
+        </div>
+      </div>
+      <div class="hub-pane-body">
+        <div class="settings-card">
+          <div class="settings-card-title">界面外观</div>
+          <div class="theme-choice-grid">
+            <button type="button" class="theme-choice-card ${theme === 'light' ? 'active' : ''}" data-pick-theme="light">
+              <div class="theme-preview light"><span></span><span></span></div>
+              <div class="theme-choice-label">浅色</div>
+            </button>
+            <button type="button" class="theme-choice-card ${theme === 'dark' ? 'active' : ''}" data-pick-theme="dark">
+              <div class="theme-preview dark"><span></span><span></span></div>
+              <div class="theme-choice-label">深色</div>
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <div class="settings-card-title">默认工作目录</div>
+          <p class="form-hint" style="margin-bottom:8px">本机 AI 会在这里读写项目文件，每个成员自动分配独立子文件夹。网页版 AI 不受影响。</p>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input id="inpHubUnifiedRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(rootDir)}" placeholder="例如：D:\\AI" />
+            <button type="button" id="btnHubPickRoot" class="ghost-btn ${hasPicker ? '' : 'hidden'}">浏览...</button>
+            <button type="button" id="btnHubSaveRoot" class="primary-btn">应用目录</button>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <div class="settings-card-title">角色分工与向导</div>
+          <p class="form-hint" style="margin-bottom:10px">默认不给 AI 预设性格，完全按你的指令工作。需要时可一键套用推荐分工或重新运行扫描向导。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" id="btnHubApplyRoles" class="ghost-btn btn-sm">套用推荐分工</button>
+            <button type="button" id="btnHubClearRoles" class="ghost-btn btn-sm">清空为默认空白</button>
+            <button type="button" id="btnHubRunWizard" class="ghost-btn btn-sm">重新运行首次向导</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll('[data-pick-theme]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const next = btn.getAttribute('data-pick-theme');
+        if (opts.onSetTheme) await opts.onSetTheme(next);
+        container.querySelectorAll('[data-pick-theme]').forEach((el) => {
+          el.classList.toggle('active', el.getAttribute('data-pick-theme') === next);
+        });
+      });
+    });
+
+    const pickBtn = container.querySelector('#btnHubPickRoot');
+    if (pickBtn && hasPicker) {
+      pickBtn.addEventListener('click', async () => {
+        const cur = container.querySelector('#inpHubUnifiedRoot').value.trim();
+        const picked = await window.desktopBridge.pickDirectory(cur);
+        if (picked) container.querySelector('#inpHubUnifiedRoot').value = picked;
+      });
+    }
+
+    container.querySelector('#btnHubSaveRoot').addEventListener('click', async (e) => {
+      const val = container.querySelector('#inpHubUnifiedRoot').value.trim();
+      if (!val) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        await apiJson('/api/workspace/unified-root', 'POST', { rootDir: val });
+        if (opts.onChanged) await opts.onChanged();
+        btn.textContent = '已应用';
+        setTimeout(() => {
+          btn.disabled = false;
+          btn.textContent = '应用目录';
+        }, 1200);
+      } catch (err) {
+        btn.disabled = false;
+        alert(err.message);
+      }
+    });
+
+    container.querySelector('#btnHubApplyRoles').addEventListener('click', async (e) => {
+      await apiJson('/api/personas/preset', 'POST', { action: 'apply_recommended' });
+      if (opts.onChanged) await opts.onChanged();
+      const b = e.currentTarget;
+      b.textContent = '已套用推荐分工';
+      setTimeout(() => (b.textContent = '套用推荐分工'), 1600);
+    });
+
+    container.querySelector('#btnHubClearRoles').addEventListener('click', async (e) => {
+      await apiJson('/api/personas/preset', 'POST', { action: 'clear_all' });
+      if (opts.onChanged) await opts.onChanged();
+      const b = e.currentTarget;
+      b.textContent = '已清空';
+      setTimeout(() => (b.textContent = '清空为默认空白'), 1600);
+    });
+
+    container.querySelector('#btnHubRunWizard').addEventListener('click', () => {
+      if (window.OnboardingModal && window.OnboardingModal.openOnboardingWizard) {
+        window.OnboardingModal.openOnboardingWizard({
+          defaultRoot: rootDir || 'D:\\AI',
+          allowClose: true,
+          onComplete: async () => {
+            if (opts.onChanged) await opts.onChanged();
+          },
+        });
+      }
+    });
+  }
+
+  async function open(opts = {}) {
+    const startTab = opts.tab || 'agents';
+    let currentTab = startTab;
+
+    box.classList.add('modal-settings-hub');
+    box.classList.remove('modal-wide');
+    backdrop.classList.remove('hidden');
+
+    box.innerHTML = `
+      <div class="settings-shell">
+        <aside class="settings-nav">
+          <div class="settings-nav-title">设置</div>
+          <nav class="settings-nav-list">
+            ${TABS.map(
+              (t) => `<button type="button" class="settings-nav-item ${t.id === startTab ? 'active' : ''}" data-hub-tab="${t.id}">
+                <span class="settings-nav-icon">${t.icon}</span>
+                <span>${escapeHtml(t.label)}</span>
+              </button>`
+            ).join('')}
+          </nav>
+        </aside>
+        <div class="settings-content-wrap">
+          <button type="button" class="settings-close-btn" id="btnCloseSettingsHub" title="关闭">${ICONS.close}</button>
+          <div id="settingsHubContent" class="settings-content"></div>
+        </div>
+      </div>
+    `;
+
+    const contentEl = box.querySelector('#settingsHubContent');
+    box.querySelector('#btnCloseSettingsHub').addEventListener('click', close);
+
+    const switchTab = async (tabId) => {
+      currentTab = tabId;
+      box.querySelectorAll('.settings-nav-item').forEach((el) => {
+        el.classList.toggle('active', el.getAttribute('data-hub-tab') === tabId);
+      });
+      contentEl.innerHTML = '';
+
+      if (tabId === 'agents' && window.AgentsModal && window.AgentsModal.renderInto) {
+        await window.AgentsModal.renderInto(contentEl, {
+          onChanged: opts.onChanged,
+          onClose: close,
+          openAddForm: Boolean(opts.openAddForm),
+        });
+        opts.openAddForm = false;
+      } else if (tabId === 'mods' && window.ModsModal && window.ModsModal.renderInto) {
+        await window.ModsModal.renderInto(contentEl, {
+          agents: (opts.getAgents && opts.getAgents()) || [],
+          defaultWorkspace: (opts.getDefaultWorkspace && opts.getDefaultWorkspace()) || '',
+          onGroupCreated: async (conv) => {
+            close();
+            if (opts.onGroupCreated) await opts.onGroupCreated(conv);
+          },
+          onClose: close,
+        });
+      } else if (tabId === 'browsers' && window.BrowserSettingsModal && window.BrowserSettingsModal.renderInto) {
+        await window.BrowserSettingsModal.renderInto(contentEl, {
+          agents: (opts.getAgents && opts.getAgents()) || [],
+          onClose: close,
+        });
+      } else if (tabId === 'usage' && window.UsageModal && window.UsageModal.renderInto) {
+        await window.UsageModal.renderInto(contentEl, { onClose: close });
+      } else if (tabId === 'general') {
+        renderGeneralTab(contentEl, opts);
+      }
+    };
+
+    box.querySelectorAll('.settings-nav-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.getAttribute('data-hub-tab');
+        if (next !== currentTab) switchTab(next);
+      });
+    });
+
+    await switchTab(startTab);
+  }
+
+  window.SettingsHub = { open, close };
+})();
