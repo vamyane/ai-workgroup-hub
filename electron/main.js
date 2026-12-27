@@ -19,6 +19,7 @@ const { startHubServer } = require('../server/index');
 
 const APP_ID = 'com.local.ai-workgroup-hub';
 if (process.platform === 'win32') {
+  app.setName('AI 工作群');
   app.setAppUserModelId(APP_ID);
 }
 

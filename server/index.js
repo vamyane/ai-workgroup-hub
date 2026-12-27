@@ -128,9 +128,43 @@ function createHubServer() {
     });
   }
 
+  function isPathWithin(targetPath, baseDir) {
+    const t = path.resolve(String(targetPath || '')).replace(/[\\/]+$/, '').toLowerCase();
+    const b = path.resolve(String(baseDir || '')).replace(/[\\/]+$/, '').toLowerCase();
+    return Boolean(t && b && (t === b || t.startsWith(b + path.sep)));
+  }
+
+  function signMcpToken(convId, agentId) {
+    return crypto
+      .createHmac('sha256', mcpToken)
+      .update(`${String(convId || '')}::${String(agentId || '')}`)
+      .digest('hex');
+  }
+
+  function verifyMcpToken(provided, convId, agentId) {
+    if (!provided || !convId || !agentId) return false;
+    const expected = signMcpToken(convId, agentId);
+    const a = Buffer.from(String(provided), 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  function isTrustedUiOrExternal(req, urlObj) {
+    const secFetch = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetch === 'same-origin') return true;
+    const origin = String(req.headers.origin || '');
+    const referer = String(req.headers.referer || '');
+    const hubOrigin = (externalController && externalController.hubUrl) || '';
+    if (hubOrigin && (origin === hubOrigin || referer.startsWith(`${hubOrigin}/`))) return true;
+    if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin) && (!hubOrigin || origin === hubOrigin)) {
+      return true;
+    }
+    return Boolean(externalController.checkAuth(req, urlObj).ok);
+  }
+
   function serveSafeFile(res, baseDir, rel) {
-    const safePath = path.normalize(path.join(baseDir, rel));
-    if (!safePath.startsWith(baseDir) || !fs.existsSync(safePath) || fs.statSync(safePath).isDirectory()) {
+    const safePath = path.resolve(baseDir, String(rel || ''));
+    if (!isPathWithin(safePath, baseDir) || !fs.existsSync(safePath) || fs.statSync(safePath).isDirectory()) {
       res.writeHead(404);
       res.end('Not found');
       return;
@@ -145,8 +179,29 @@ function createHubServer() {
 
   const server = http.createServer(async (req, res) => {
     try {
+      const hostHdr = String(req.headers.host || '');
+      if (hostHdr && !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHdr)) {
+        return sendJson(res, 403, { error: '禁止非本机 Host 访问' });
+      }
+      const originHdr = String(req.headers.origin || '');
+      if (originHdr && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(originHdr)) {
+        return sendJson(res, 403, { error: '禁止跨站来源访问' });
+      }
+
       const urlObj = new URL(req.url, 'http://127.0.0.1');
       const pathname = urlObj.pathname;
+
+      if (
+        (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') &&
+        pathname.startsWith('/api/') &&
+        !pathname.startsWith('/api/ext/') &&
+        !pathname.startsWith('/api/mcp/')
+      ) {
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (ct && /^(text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)/.test(ct)) {
+          return sendJson(res, 415, { error: '仅接受 application/json 请求' });
+        }
+      }
 
       if (req.method === 'GET' && pathname === '/api/events') {
         res.writeHead(200, {
@@ -295,25 +350,40 @@ function createHubServer() {
         return sendJson(res, 200, { ok: true, iconUrl });
       }
 
-      // Internal protected MCP group-chat bridge endpoints
+      // Internal protected MCP group-chat bridge endpoints (per-conv, per-agent HMAC identity binding)
       if (pathname.startsWith('/api/mcp/group/')) {
         const hdrToken = String(req.headers['x-hub-mcp-token'] || '');
-        if (!hdrToken || hdrToken !== mcpToken) {
-          return sendJson(res, 403, { error: 'MCP 鉴权失败' });
-        }
+        const hdrConv = String(req.headers['x-hub-mcp-conv'] || '');
+        const hdrAgent = String(req.headers['x-hub-mcp-agent'] || '');
         if (req.method === 'GET' && pathname === '/api/mcp/group/members') {
           const convId = urlObj.searchParams.get('convId') || '';
+          const boundConv = hdrConv || convId;
+          if (convId !== boundConv || !verifyMcpToken(hdrToken, boundConv, hdrAgent)) {
+            return sendJson(res, 403, { error: 'MCP 鉴权失败' });
+          }
           return sendJson(res, 200, router.listGroupMembersForMcp(convId));
         }
         if (req.method === 'GET' && pathname === '/api/mcp/group/messages') {
           const convId = urlObj.searchParams.get('convId') || '';
+          const boundConv = hdrConv || convId;
+          if (convId !== boundConv || !verifyMcpToken(hdrToken, boundConv, hdrAgent)) {
+            return sendJson(res, 403, { error: 'MCP 鉴权失败' });
+          }
           const limit = Number(urlObj.searchParams.get('limit')) || 15;
           return sendJson(res, 200, router.readGroupMessagesForMcp(convId, limit));
         }
         if (req.method === 'POST' && pathname === '/api/mcp/group/post') {
           const body = await readJsonBody(req);
+          const convId = String(body.convId || '');
+          const agentId = String(body.agentId || '');
+          const boundConv = hdrConv || convId;
+          const boundAgent = hdrAgent || agentId;
+          if (convId !== boundConv || agentId !== boundAgent || !verifyMcpToken(hdrToken, boundConv, boundAgent)) {
+            return sendJson(res, 403, { error: 'MCP 鉴权失败' });
+          }
           return sendJson(res, 200, router.handleMcpPost(body));
         }
+        return sendJson(res, 403, { error: 'MCP 鉴权失败' });
       }
 
       // External commander protocol (Streamable HTTP MCP + REST API)
@@ -323,10 +393,16 @@ function createHubServer() {
       }
 
       if (req.method === 'GET' && pathname === '/api/ext/info') {
+        if (!isTrustedUiOrExternal(req, urlObj)) {
+          return sendJson(res, 403, { error: '仅限本应用界面或携带有效密钥访问' });
+        }
         return sendJson(res, 200, externalController.getClientSetupInfo());
       }
 
       if (req.method === 'POST' && pathname === '/api/ext/config') {
+        if (!isTrustedUiOrExternal(req, urlObj)) {
+          return sendJson(res, 403, { error: '仅限本应用界面或携带有效密钥访问' });
+        }
         const body = await readJsonBody(req);
         return sendJson(res, 200, externalController.updateConfig(body));
       }
@@ -447,7 +523,7 @@ function createHubServer() {
         const baseDir = path.resolve((conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir);
         const rootDir = path.resolve(store.state.unifiedRootDir || baseDir);
         const candidate = path.resolve(baseDir, relFile);
-        const allowed = candidate.startsWith(baseDir) || candidate.startsWith(rootDir);
+        const allowed = isPathWithin(candidate, baseDir) || isPathWithin(candidate, rootDir);
         const ext = path.extname(candidate).toLowerCase();
         if (!allowed || !['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext) || !fs.existsSync(candidate)) {
           res.writeHead(404);
@@ -698,7 +774,7 @@ function createHubServer() {
     server,
     store,
     setHubUrl(hubUrl) {
-      pool.setMcpBridge({ hubUrl, mcpToken });
+      pool.setMcpBridge({ hubUrl, mcpToken, signToken: signMcpToken });
       externalController.setHubUrl(hubUrl);
     },
     dispose() {

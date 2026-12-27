@@ -215,15 +215,45 @@ async function ensureGeminiBrowser(dataDir, onTool) {
   throw new Error(`默认浏览器（${browser.name}）Gemini 桥接端口 (${GEMINI_DEBUG_PORT}) 启动超时，请重试一次。`);
 }
 
+let geminiQueue = Promise.resolve();
+function withGeminiLock(fn) {
+  const next = geminiQueue.then(() => fn(), () => fn());
+  geminiQueue = next.catch(() => {});
+  return next;
+}
+
 function cdpClient(wsUrl) {
   return new Promise((resolve, reject) => {
+    let settledOpen = false;
     const ws = new WebSocket(wsUrl);
     let nextId = 1;
     const pending = new Map();
 
+    const rejectAllPending = (reason) => {
+      const err = new Error(reason);
+      for (const [, h] of pending) {
+        try {
+          h.reject(err);
+        } catch (_e) {}
+      }
+      pending.clear();
+    };
+
+    const openTimer = setTimeout(() => {
+      if (settledOpen) return;
+      settledOpen = true;
+      try {
+        ws.close();
+      } catch (_e) {}
+      reject(new Error('连接 Gemini 浏览器调试通道超时'));
+    }, 10000);
+
     ws.addEventListener('open', () => {
+      if (settledOpen) return;
+      settledOpen = true;
+      clearTimeout(openTimer);
       resolve({
-        call(method, params = {}, timeoutMs = 15000) {
+        call(method, params = {}, timeoutMs = 30000) {
           return new Promise((res, rej) => {
             const id = nextId++;
             const timer = setTimeout(() => {
@@ -240,13 +270,20 @@ function cdpClient(wsUrl) {
                 rej(e);
               },
             });
-            ws.send(JSON.stringify({ id, method, params }));
+            try {
+              ws.send(JSON.stringify({ id, method, params }));
+            } catch (sendErr) {
+              clearTimeout(timer);
+              pending.delete(id);
+              rej(sendErr);
+            }
           });
         },
         close() {
           try {
             ws.close();
           } catch (_e) {}
+          rejectAllPending('浏览器调试连接已关闭');
         },
       });
     });
@@ -263,7 +300,19 @@ function cdpClient(wsUrl) {
       } catch (_e) {}
     });
 
-    ws.addEventListener('error', () => reject(new Error('无法连接 Gemini 浏览器调试通道')));
+    ws.addEventListener('close', () => {
+      clearTimeout(openTimer);
+      rejectAllPending('浏览器调试连接已断开');
+    });
+
+    ws.addEventListener('error', () => {
+      clearTimeout(openTimer);
+      rejectAllPending('无法连接 Gemini 浏览器调试通道');
+      if (!settledOpen) {
+        settledOpen = true;
+        reject(new Error('无法连接 Gemini 浏览器调试通道'));
+      }
+    });
   });
 }
 
@@ -372,7 +421,11 @@ async function switchGeminiModeAndModel(cdp, evalJs, webMode, modelName, thinkin
  * directly from an already-open Gemini web tab via CDP.
  * Filters out locked models (e.g., Carbon with lock icon on Pro accounts).
  */
-async function probeGeminiWebCapabilities({ browserRegistry, dataDir } = {}) {
+async function probeGeminiWebCapabilities(opts = {}) {
+  return withGeminiLock(() => _probeGeminiWebCapabilitiesInner(opts));
+}
+
+async function _probeGeminiWebCapabilitiesInner({ browserRegistry, dataDir } = {}) {
   const baseModels = [{ id: '', name: '跟随网页当前模型' }];
   const webModes = [
     { id: 'chat', name: '对话' },
@@ -601,7 +654,11 @@ async function probeGeminiWebCapabilities({ browserRegistry, dataDir } = {}) {
   }
 }
 
-async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model, thinkingLevel, attachments, promptText, onChunk, onTool, signal }) {
+async function runGeminiWebTurn(opts) {
+  return withGeminiLock(() => _runGeminiWebTurnInner(opts));
+}
+
+async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, model, thinkingLevel, attachments, promptText, onChunk, onTool, signal }) {
   const reg = browserRegistry || new BrowserRegistry(dataDir);
   const { port, tab, needsNav, justOpened, browser } = await reg.ensureTabForUrl(
     'gemini',
@@ -624,30 +681,47 @@ async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model,
       await sleep(2500);
     }
 
-    const evalJs = async (expression, userGesture = false) => {
-      const res = await cdp.call('Runtime.evaluate', {
-        expression,
-        returnByValue: true,
-        awaitPromise: true,
-        userGesture,
-      });
-      if (res && res.exceptionDetails) {
-        const msg =
-          (res.exceptionDetails.exception && res.exceptionDetails.exception.description) ||
-          res.exceptionDetails.text ||
-          'eval_exception';
-        return { __evalError: String(msg) };
+    const evalJs = async (expression, userGesture = false, awaitPromise = false) => {
+      const exec = async () => {
+        const res = await cdp.call('Runtime.evaluate', {
+          expression,
+          returnByValue: true,
+          awaitPromise,
+          userGesture,
+        });
+        if (res && res.exceptionDetails) {
+          const msg =
+            (res.exceptionDetails.exception && res.exceptionDetails.exception.description) ||
+            res.exceptionDetails.text ||
+            'eval_exception';
+          return { __evalError: String(msg) };
+        }
+        return res?.result?.value;
+      };
+      try {
+        return await exec();
+      } catch (err) {
+        if (/CDP 调用超时/i.test(String((err && err.message) || ''))) {
+          // One-shot wake & retry when a backgrounded Chromium tab temporarily stalled
+          try { await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true }, 8000); } catch (_e) {}
+          try { await cdp.call('Page.bringToFront', {}, 8000); } catch (_e) {}
+          await sleep(400);
+          return await exec();
+        }
+        throw err;
       }
-      return res?.result?.value;
     };
 
-    // Smart hydration poll (up to 12s): hidden/minimized Chromium windows throttle timers while loading Angular/SPA
+    // Smart hydration poll (up to 15s): hidden/minimized Chromium windows throttle timers while loading Angular/SPA
     let state = null;
     let consecutiveLoginHits = 0;
+    let hydrationErrors = 0;
+    let reloadedOnce = false;
     const pollStart = Date.now();
-    const maxWaitMs = 12000;
+    const maxWaitMs = 15000;
     while (Date.now() - pollStart < maxWaitMs) {
-      state = await evalJs(`(() => {
+      try {
+        state = await evalJs(`(() => {
         const url = location.href || '';
         const readyState = document.readyState || '';
         const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
@@ -663,6 +737,25 @@ async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model,
         const uqCount = document.querySelectorAll('user-query').length;
         return { url, readyState, onLoginPage, hasEditor: Boolean(editor), hasAccountAvatar, needsLogin, respCount: count, uqCount };
       })()`);
+        hydrationErrors = 0;
+      } catch (err) {
+        hydrationErrors += 1;
+        if (hydrationErrors >= 2 && !reloadedOnce) {
+          reloadedOnce = true;
+          try {
+            await cdp.call('Page.enable', {}, 8000);
+            await cdp.call('Page.navigate', { url: GEMINI_URL }, 15000);
+            await sleep(2500);
+            hydrationErrors = 0;
+            continue;
+          } catch (_reErr) {}
+        }
+        if (hydrationErrors >= 3) {
+          throw new Error(`Gemini 网页标签页无响应（可能被浏览器冻结），请先重启对应的 Gemini 浏览器窗口后再试：${err.message}`);
+        }
+        await sleep(600);
+        continue;
+      }
 
       if (state && state.__evalError) {
         throw new Error(`检查 Gemini 页面状态失败：${state.__evalError}`);
@@ -720,6 +813,9 @@ async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model,
       } catch (_e) {}
     }
 
+    if (signal && signal.aborted) {
+      return { text: '[已手动停止]' };
+    }
     if (onTool) onTool('正在向 Gemini 网页发送指令...');
 
     // Step 1: Focus editor & select all existing content (NEVER assign innerHTML — Gemini enforces Trusted Types)
@@ -814,7 +910,7 @@ async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model,
       if (btn) { btn.click(); return true; }
       return false;
     })()`, true);
-    await sleep(700);
+    await sleep(1200);
     submitCheck = await checkSubmitted();
 
     // Method B: native CDP Enter key sequence (rawKeyDown -> char -> keyUp) on focused editor
@@ -877,17 +973,23 @@ async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model,
     if (onTool) onTool('等待 Gemini 网页回复...');
     let lastText = '';
     let stableTicks = 0;
+    let consecutivePollErrors = 0;
     const start = Date.now();
+    let lastActivityAt = start;
+    const idleLimitMs = webMode === 'task' ? 360000 : 240000;
+    const maxTotalMs = 720000;
 
-    while (Date.now() - start < 120000) {
+    while (Date.now() - start < maxTotalMs && Date.now() - lastActivityAt < idleLimitMs) {
       if (signal && signal.aborted) {
         return { text: lastText || '[已手动停止]' };
       }
-      await sleep(550);
-      const poll = await evalJs(`(() => {
-        const nodes = document.querySelectorAll('model-response .markdown, model-response message-content, message-content .markdown, model-response .model-response-text, .response-content');
-        const stopBtn = document.querySelector('mat-icon[fonticon="stop"], button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button');
-        const count = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content').length;
+      await sleep(600);
+      let poll = null;
+      try {
+        poll = await evalJs(`(() => {
+        const nodes = document.querySelectorAll('model-response .markdown, model-response message-content, message-content .markdown, model-response .model-response-text, .response-content, response-container .markdown, [data-test-id*="response"]');
+        const stopBtn = document.querySelector('mat-icon[fonticon="stop"], button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button, mat-progress-spinner, [aria-label*="Generating" i], [aria-label*="正在生成"]');
+        const count = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content, response-container').length;
         const last = nodes.length ? nodes[nodes.length - 1] : null;
         return {
           count,
@@ -895,12 +997,24 @@ async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model,
           text: last ? (last.innerText || '').trim() : ''
         };
       })()`);
+        consecutivePollErrors = 0;
+      } catch (pollErr) {
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors >= 5) {
+          throw new Error(`等待 Gemini 回复时标签页连续无响应，请确认窗口未冻结后重试：${pollErr.message}`);
+        }
+        continue;
+      }
 
       if (!poll || poll.__evalError) continue;
+      if (poll.generating) {
+        lastActivityAt = Date.now();
+      }
       if (poll.count > prevCount && poll.text) {
         if (poll.text !== lastText) {
           lastText = poll.text;
           stableTicks = 0;
+          lastActivityAt = Date.now();
           if (onChunk) onChunk('', lastText);
         } else {
           stableTicks += 1;

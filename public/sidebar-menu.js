@@ -187,5 +187,98 @@
     });
   }
 
-  window.SidebarMenu = { showDmContextMenu, closeContextMenu, initCollapsibleSections, initSidebarResizer };
+  const LS_COMPOSER_H_KEY = 'aihub_composer_height';
+
+  function initComposerResizer() {
+    const resizer = document.getElementById('composerResizer');
+    const input = document.getElementById('msgInput');
+    if (!resizer || !input) return;
+
+    const minH = 52;
+    const defaultAutoMax = 200;
+    const getMaxH = () => Math.max(220, Math.round(window.innerHeight * 0.52));
+
+    let manualHeight = null;
+
+    const applyManualHeight = (h) => {
+      const clamped = Math.max(minH, Math.min(getMaxH(), Math.round(h)));
+      manualHeight = clamped;
+      document.documentElement.style.setProperty('--composer-input-h', `${clamped}px`);
+      input.style.height = `${clamped}px`;
+      return clamped;
+    };
+
+    const syncAutoHeight = () => {
+      if (manualHeight !== null) return;
+      input.style.height = 'auto';
+      const next = Math.min(defaultAutoMax, Math.max(minH, input.scrollHeight));
+      input.style.height = `${next}px`;
+    };
+
+    try {
+      const saved = Number(localStorage.getItem(LS_COMPOSER_H_KEY));
+      if (saved >= minH) {
+        applyManualHeight(saved);
+      } else {
+        syncAutoHeight();
+      }
+    } catch (_e) {
+      syncAutoHeight();
+    }
+
+    input.addEventListener('input', syncAutoHeight);
+
+    let dragging = false;
+    let startY = 0;
+    let startH = minH;
+
+    resizer.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      dragging = true;
+      startY = e.clientY;
+      startH = input.getBoundingClientRect().height || minH;
+      resizer.classList.add('is-dragging');
+      document.body.style.cursor = 'row-resize';
+      document.body.style.userSelect = 'none';
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      applyManualHeight(startH + (startY - e.clientY));
+    });
+
+    window.addEventListener('mouseup', () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove('is-dragging');
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      if (manualHeight !== null) {
+        try {
+          localStorage.setItem(LS_COMPOSER_H_KEY, String(manualHeight));
+        } catch (_e) {}
+      }
+    });
+
+    resizer.addEventListener('dblclick', () => {
+      manualHeight = null;
+      document.documentElement.style.removeProperty('--composer-input-h');
+      input.style.height = '';
+      try {
+        localStorage.removeItem(LS_COMPOSER_H_KEY);
+      } catch (_e) {}
+      syncAutoHeight();
+    });
+
+    window.addEventListener('resize', () => {
+      if (manualHeight !== null && manualHeight > getMaxH()) {
+        applyManualHeight(getMaxH());
+      }
+    });
+
+    return { syncAutoHeight };
+  }
+
+  window.SidebarMenu = { showDmContextMenu, closeContextMenu, initCollapsibleSections, initSidebarResizer, initComposerResizer };
 })();

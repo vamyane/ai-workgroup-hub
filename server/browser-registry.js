@@ -129,6 +129,8 @@ class BrowserRegistry {
     this.settingsFile = path.join(this.dataDir, 'browser-settings.json');
     this.settings = this._load();
     this.cachedBrowsers = null;
+    this._inFlightTabs = new Map();
+    this._spawnedPids = new Set();
   }
 
   _load() {
@@ -224,7 +226,17 @@ class BrowserRegistry {
     return dir;
   }
 
+  async isRealBrowserPort(port) {
+    const ver = await getJsonLocal(`http://127.0.0.1:${port}/json/version`, 700);
+    if (!ver || typeof ver !== 'object') return false;
+    const browserStr = String(ver.Browser || '');
+    if (/electron/i.test(browserStr)) return false;
+    return /chrome|edg|doubao|brave|chromium/i.test(browserStr);
+  }
+
   async isPortAlive(port) {
+    const isReal = await this.isRealBrowserPort(port);
+    if (!isReal) return null;
     const list = await getJsonLocal(`http://127.0.0.1:${port}/json`, 700);
     return Array.isArray(list) ? list : null;
   }
@@ -232,9 +244,9 @@ class BrowserRegistry {
   async setBrowserWindowVisible(port, show, targetTabId = null) {
     const list = await this.isPortAlive(port);
     if (!list) return false;
-    const page =
-      (targetTabId && list.find((t) => t.type === 'page' && t.id === targetTabId && t.webSocketDebuggerUrl)) ||
-      list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+    const page = targetTabId
+      ? list.find((t) => t.type === 'page' && t.id === targetTabId && t.webSocketDebuggerUrl)
+      : list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
     if (!page) return false;
     return new Promise((resolve) => {
       let ws;
@@ -260,6 +272,9 @@ class BrowserRegistry {
       ws.addEventListener('message', (ev) => {
         try {
           const m = JSON.parse(String(ev.data));
+          if (m.error) {
+            return done(false);
+          }
           if (m.id === 1 && m.result && m.result.windowId !== undefined) {
             windowId = m.result.windowId;
             if (!show) {
@@ -307,6 +322,18 @@ class BrowserRegistry {
   }
 
   async ensureTabForUrl(agentId, targetUrl, urlPattern, onTool) {
+    const key = `${agentId || 'default'}::${targetUrl}`;
+    if (this._inFlightTabs.has(key)) {
+      return await this._inFlightTabs.get(key);
+    }
+    const p = this._ensureTabForUrlInner(agentId, targetUrl, urlPattern, onTool).finally(() => {
+      this._inFlightTabs.delete(key);
+    });
+    this._inFlightTabs.set(key, p);
+    return await p;
+  }
+
+  async _ensureTabForUrlInner(agentId, targetUrl, urlPattern, onTool) {
     const browser = this.resolveBrowserForAgent(agentId);
     if (!browser) {
       throw new Error('未找到可用的 Chromium 内核浏览器（豆包浏览器 / Edge / Chrome）。');
@@ -348,6 +375,10 @@ class BrowserRegistry {
       `--user-data-dir=${profileDir}`,
       '--no-first-run',
       '--no-default-browser-check',
+      '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-features=CalculateNativeWinOcclusion,msEdgeSleepingTabs',
     ];
     if (browser.windowMode === 'hide') {
       args.push('--window-position=-32000,-32000', '--start-minimized');
@@ -363,11 +394,16 @@ class BrowserRegistry {
     }
 
     // Do NOT pass windowsHide: true (SW_HIDE prevents Chromium from restoring the window via CDP when login is needed!)
-    spawn(browser.exePath, args, {
+    const proc = spawn(browser.exePath, args, {
       detached: true,
       stdio: 'ignore',
       windowsHide: false,
-    }).unref();
+    });
+    if (proc && proc.pid) {
+      this._spawnedPids.add(proc.pid);
+      proc.once('exit', () => this._spawnedPids.delete(proc.pid));
+    }
+    proc.unref();
 
     for (let i = 0; i < 24; i++) {
       await sleep(450);

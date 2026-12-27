@@ -47,9 +47,39 @@ foreach ($sub in @('electron', 'server', 'public', 'assets')) {
 }
 Copy-Item -LiteralPath (Join-Path $ProjectDir 'package.json') -Destination (Join-Path $appDest 'package.json') -Force
 
-Write-Host "[4/4] Updating Desktop shortcut..."
-$exePath = Join-Path $OutDir 'AI工作群.exe'
 $icoPath = Join-Path $appDest 'assets\icon.ico'
+$exePath = Join-Path $OutDir 'AI工作群.exe'
+$rceditCandidates = @(
+  (Join-Path $ProjectDir 'node_modules\rcedit\bin\rcedit-x64.exe'),
+  (Join-Path $ProjectDir 'node_modules\rcedit\bin\rcedit.exe')
+)
+$rceditExe = $rceditCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $rceditExe) {
+  $cmd = Get-Command rcedit-x64, rcedit -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($cmd) { $rceditExe = $cmd.Source }
+}
+if ($rceditExe -and (Test-Path -LiteralPath $icoPath)) {
+  Write-Host "[3.5/4] Embedding icon & Windows metadata into AI工作群.exe..."
+  # Refresh clean electron.exe copy before patching so rcedit always applies cleanly
+  Copy-Item -LiteralPath (Join-Path $ElectronSrc 'electron.exe') -Destination $exePath -Force
+  $pkgVer = try { (Get-Content -LiteralPath (Join-Path $ProjectDir 'package.json') -Raw | ConvertFrom-Json).version } catch { '2.6.1' }
+  $winVer = if ($pkgVer -match '^\d+\.\d+\.\d+$') { "$pkgVer.0" } else { '2.6.1.0' }
+  & $rceditExe $exePath `
+    --set-icon $icoPath `
+    --set-version-string "ProductName" "AI 工作群" `
+    --set-version-string "FileDescription" "AI 工作群" `
+    --set-version-string "InternalName" "AIWorkgroupHub" `
+    --set-version-string "OriginalFilename" "AI工作群.exe" `
+    --set-file-version $winVer `
+    --set-product-version $winVer
+  if ($LASTEXITCODE -ne 0) {
+    Write-Warning "rcedit exited with code $LASTEXITCODE; continuing with default executable icon."
+  }
+} else {
+  Write-Warning "rcedit not found; run 'npm install' to embed custom icon into AI工作群.exe."
+}
+
+Write-Host "[4/4] Updating Desktop shortcut..."
 $sh = New-Object -ComObject WScript.Shell
 $lnk = $sh.CreateShortcut((Join-Path $env:USERPROFILE 'Desktop\AI工作群.lnk'))
 $lnk.TargetPath = $exePath

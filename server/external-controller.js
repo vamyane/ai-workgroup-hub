@@ -37,7 +37,7 @@ const EXTERNAL_TOOLS = [
         text: { type: 'string', description: '任务正文，可用 @成员名 或 @所有人 指定执行者' },
         senderName: { type: 'string', description: '发件人显示名（默认 Muse）' },
         wait: { type: 'boolean', description: '是否等待执行完成再返回结果（默认 true）' },
-        timeoutSec: { type: 'number', description: '等待超时秒数（10~600，默认 180）' },
+        timeoutSec: { type: 'number', description: '等待超时秒数（10~1200，默认 600）' },
       },
       required: ['text'],
     },
@@ -51,7 +51,7 @@ const EXTERNAL_TOOLS = [
         convId: { type: 'string', description: '群聊 ID（默认 group-all）' },
         msgId: { type: 'string', description: '包含 @点名 的 AI 消息 ID' },
         wait: { type: 'boolean', description: '是否等待接力完成再返回（默认 true）' },
-        timeoutSec: { type: 'number', description: '等待超时秒数（10~600，默认 180）' },
+        timeoutSec: { type: 'number', description: '等待超时秒数（10~1200，默认 600）' },
       },
       required: ['msgId'],
     },
@@ -164,13 +164,11 @@ class ExternalController {
     return this.getClientSetupInfo();
   }
 
-  _extractToken(req, urlObj) {
+  _extractToken(req, _urlObj) {
     const auth = String((req && req.headers && req.headers.authorization) || '');
     if (/^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
     const headerTok = String((req && req.headers && req.headers['x-workgroup-token']) || '').trim();
-    if (headerTok) return headerTok;
-    const queryTok = urlObj && urlObj.searchParams ? String(urlObj.searchParams.get('token') || '').trim() : '';
-    return queryTok;
+    return headerTok;
   }
 
   checkAuth(req, urlObj) {
@@ -195,7 +193,6 @@ class ExternalController {
   getClientSetupInfo() {
     const base = this.hubUrl || 'http://127.0.0.1:17880';
     const mcpHttpUrl = `${base}/mcp`;
-    const mcpHttpUrlWithToken = `${base}/mcp?token=${this.config.token}`;
     const scriptPath = path.join(__dirname, 'external-mcp-server.js');
     const sysNode = resolveNodeExe();
     const hasRealNode = Boolean(sysNode && fs.existsSync(sysNode) && /node(\.exe)?$/i.test(path.basename(sysNode)));
@@ -249,7 +246,6 @@ class ExternalController {
       token: this.config.token,
       hubUrl: base,
       mcpHttpUrl,
-      mcpHttpUrlWithToken,
       stdioConfigJson,
       musePromptText,
     };
@@ -279,7 +275,7 @@ class ExternalController {
       taskPromise.catch((err) => console.error('[external task error]', err));
       return { started: true, convId: conv.id };
     }
-    const ms = Math.min(Math.max(Number(timeoutSec) || 180, 10), 600) * 1000;
+    const ms = Math.min(Math.max(Number(timeoutSec) || 600, 10), 1200) * 1000;
     let timer = null;
     const timeoutPromise = new Promise((resolve) => {
       timer = setTimeout(() => resolve({ __timedOut: true }), ms);

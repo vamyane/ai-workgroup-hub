@@ -835,10 +835,13 @@ class GroupRouter {
       if (/Authentication required/i.test(friendlyErr)) {
         friendlyErr = `${agent.name} CLI 尚未完成登录授权（桌面端与 CLI 登录态隔离）。请在终端运行一次对应登录命令完成授权（如 WorkBuddy 运行 codebuddy 后输入 /login），然后再发消息。`;
       }
+      const hasPartial = Boolean(cur && cur.text && cur.text.trim());
       const errMsg = runState.cancelled
-        ? cur && cur.text
+        ? hasPartial
           ? `${cur.text}\n\n[已手动停止]`
           : '[已手动停止]'
+        : hasPartial
+        ? `${cur.text}\n\n⚠️ ${agent.name} 中途出错：${friendlyErr}`
         : `调用本地 ${agent.name} 出错：${friendlyErr}`;
       const updated = this.store.updateMessage(
         conv.id,

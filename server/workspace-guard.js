@@ -5,13 +5,42 @@ const path = require('path');
 
 const IGNORE_DIRS = new Set(['.git', 'node_modules', '.tmp', '__pycache__', '.venv', 'dist']);
 
+function realpathSafe(targetPath) {
+  let current = path.resolve(String(targetPath));
+  const tail = [];
+  while (true) {
+    try {
+      if (fs.existsSync(current)) {
+        const real = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native(current) : fs.realpathSync(current);
+        return tail.length ? path.join(real, ...tail.reverse()) : real;
+      }
+    } catch (_e) {}
+    const parent = path.dirname(current);
+    if (parent === current) return path.resolve(String(targetPath));
+    tail.push(path.basename(current));
+    current = parent;
+  }
+}
+
 function normPath(p) {
   if (!p) return '';
   try {
-    return path.resolve(String(p)).replace(/[\\/]+$/, '').toLowerCase();
+    return realpathSafe(p).replace(/[\\/]+$/, '').toLowerCase();
   } catch (_e) {
     return String(p).toLowerCase();
   }
+}
+
+function expandEnvVars(str) {
+  return String(str || '')
+    .replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, name) => {
+      const val = process.env[name] || process.env[name.toUpperCase()];
+      return val !== undefined ? val : m;
+    })
+    .replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (m, name) => {
+      const val = process.env[name] || process.env[name.toUpperCase()];
+      return val !== undefined ? val : m;
+    });
 }
 
 function isInsideRoot(targetPath, rootDir) {
@@ -52,10 +81,10 @@ function buildIsolatedEnv(baseEnv, rootDir) {
   return env;
 }
 
-const WIN_PATH_RE = /[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n'"]+(?:\\|$))+/g;
+const WIN_PATH_RE = /(?:\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:[\\/][^\\/:*?"<>|\r\n'"]+)*|[A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n'"]+(?:[\\/]|$))+)/g;
 const WRITE_HINT_RE = /\b(write|edit|delete|remove|unlink|mkdir|rmdir|move|rename|copy|create|save|patch|replace)\b|写入|删除|修改|移动|覆盖/i;
-const DESTRUCTIVE_CMD_RE = /\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|remove-item|del\s+\/[sq]|erase\s+\/[sq]|rmdir\s+\/s|rd\s+\/s|format\s+[a-z]:|reg\s+delete|unlink\b)/i;
-const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s)|(?:^|\s)>{1,2}\s*["']?[A-Za-z]:\\/i;
+const DESTRUCTIVE_CMD_RE = /\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|rm\s+-[a-z]*r|remove-item|del\s+(?:\/[a-z]\s+)*|erase\s+(?:\/[a-z]\s+)*|rmdir\s+\/s|rd\s+\/s|format\s+[a-z]:|reg\s+delete|unlink\b)/i;
+const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s|xcopy\b|robocopy\b|reg\s+add|curl\s+.*(?:-o|--output)\b|python\d*\s+-c\b|node\s+-e\b)|(?:^|\s)>{1,2}\s*(?!&|nul\b|\/dev\/null\b)\S+/i;
 const READ_ONLY_KIND_RE = /^(read|search|list|find|fetch|think|grep|glob|view)$/i;
 const READ_ONLY_TITLE_RE = /\b(read|view|list|search|find|grep|glob|stat|inspect|show|get|fetch|cat|dir)\b|读取|查看|搜索|查找|浏览|列出/i;
 
@@ -70,7 +99,8 @@ function classifyShellCommand(text) {
 function extractCandidatePaths(obj, out = []) {
   if (!obj) return out;
   if (typeof obj === 'string') {
-    const matches = obj.match(WIN_PATH_RE);
+    const expanded = expandEnvVars(obj).replace(/^\\\\\?\\/, '');
+    const matches = expanded.match(WIN_PATH_RE);
     if (matches) {
       for (const m of matches) {
         const cleaned = m.replace(/[.,;)\]}>]+$/, '').trim();
@@ -86,8 +116,10 @@ function extractCandidatePaths(obj, out = []) {
   if (typeof obj === 'object') {
     for (const [k, v] of Object.entries(obj)) {
       if (k === 'path' || k === 'filePath' || k === 'cwd' || k === 'target' || k === 'destination' || k === 'locations') {
-        if (typeof v === 'string' && /^[A-Za-z]:\\/.test(v)) out.push(v);
-        else extractCandidatePaths(v, out);
+        if (typeof v === 'string' && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(expandEnvVars(v))) {
+          const clean = expandEnvVars(v).replace(/^\\\\\?\\/, '');
+          if (!out.includes(clean)) out.push(clean);
+        } else extractCandidatePaths(v, out);
       } else {
         extractCandidatePaths(v, out);
       }
@@ -98,7 +130,7 @@ function extractCandidatePaths(obj, out = []) {
 
 /**
  * 在 ACP session/request_permission 阶段按用户所选守卫模式做边界保护。
- * - 'guide'（默认推荐）：引导产出到工作目录，允许自由读取与执行正常命令，仅拦截工作区外的破坏性删除命令。
+ * - 'guide'（默认推荐）：引导产出到工作目录，允许自由读取与执行正常命令，仅拦截工作区外及根目录本身的破坏性删除。
  * - 'strict'：允许任意只读文件与只读命令，拦截工作区外的文件写入、修改与删除。
  */
 function checkPermissionPayload(params, allowedRoot, guardMode = 'guide') {
@@ -114,12 +146,14 @@ function checkPermissionPayload(params, allowedRoot, guardMode = 'guide') {
       ? [rawInput.command, rawInput.CommandLine, rawInput.cmd, rawInput.script, title].filter(Boolean).join(' ')
       : title;
 
-  // Explicitly allow pure read-only operations in ALL modes
-  if (READ_ONLY_KIND_RE.test(kind)) return { allowed: true };
-
   const cmdClass = classifyShellCommand(cmdText);
   const isDeleteTool = /\b(delete|remove|unlink|rmdir)\b|删除/i.test(label);
   const isWriteTool = WRITE_HINT_RE.test(label);
+
+  // Only allow declared read-only kinds when command classification itself is readonly
+  if (READ_ONLY_KIND_RE.test(kind) && cmdClass === 'readonly' && !isDeleteTool && !isWriteTool) {
+    return { allowed: true };
+  }
 
   // In 'guide' mode: let AIs work freely! Only act as safety net against destructive deletes outside workspace.
   if (mode === 'guide') {
@@ -131,31 +165,31 @@ function checkPermissionPayload(params, allowedRoot, guardMode = 'guide') {
   }
 
   const candidates = extractCandidatePaths([toolCall.locations, toolCall.rawInput, toolCall.title]);
-  // Allow system binaries and user-home read-only caches if not in explicit locations
   const explicitPaths = [];
   if (Array.isArray(toolCall.locations)) {
     for (const loc of toolCall.locations) {
-      if (loc && typeof loc.path === 'string') explicitPaths.push(loc.path);
+      if (loc && typeof loc.path === 'string') explicitPaths.push(expandEnvVars(loc.path).replace(/^\\\\\?\\/, ''));
     }
   }
   if (toolCall.rawInput && typeof toolCall.rawInput === 'object') {
     for (const key of ['path', 'file_path', 'filePath', 'target_file', 'destination', 'output']) {
       const val = toolCall.rawInput[key];
-      if (typeof val === 'string' && /^[A-Za-z]:\\/.test(val)) explicitPaths.push(val);
+      if (typeof val === 'string' && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(expandEnvVars(val))) {
+        explicitPaths.push(expandEnvVars(val).replace(/^\\\\\?\\/, ''));
+      }
     }
   }
 
-  const checkList = explicitPaths.length > 0 ? explicitPaths : candidates;
-  const sysIgnore = [
-    process.env.WINDIR || 'C:\\Windows',
-    'C:\\Program Files',
-    'C:\\Program Files (x86)',
-  ].map(normPath);
+  // Union explicit paths + extracted command candidates so decoy locations cannot hide external targets
+  const checkList = [...new Set([...explicitPaths, ...candidates])];
+  const rootNorm = normPath(allowedRoot);
 
   for (const p of checkList) {
-    if (!/^[A-Za-z]:\\/.test(p)) continue;
-    const np = normPath(p);
-    if (sysIgnore.some((s) => s && (np === s || np.startsWith(s + path.sep)))) continue;
+    if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(p)) continue;
+    // Block deleting the workspace root itself
+    if ((cmdClass === 'destructive' || isDeleteTool) && normPath(p) === rootNorm) {
+      return { allowed: false, blockedPath: p };
+    }
     if (!isInsideRoot(p, allowedRoot)) {
       return { allowed: false, blockedPath: p };
     }

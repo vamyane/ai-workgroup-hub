@@ -5,7 +5,7 @@
   const { renderAgentIcon, renderGroupCollage } = window.AvatarHelper;
   const { openGroupModal, openWorkspaceModal, openGroupModelsModal } = window.HubModals;
   const { openAgentsManagerModal } = window.AgentsModal;
-  const { showDmContextMenu, initCollapsibleSections, initSidebarResizer } = window.SidebarMenu;
+  const { showDmContextMenu, initCollapsibleSections, initSidebarResizer, initComposerResizer } = window.SidebarMenu;
   const { openOnboardingWizard } = window.OnboardingModal;
   const { initAttachments } = window.AttachmentsUI;
   const { renderGlobalActiveBar, wrapAvatarWithStatus } = window.StatusIndicators;
@@ -605,6 +605,7 @@
     if (state.running[conv.id]) return;
 
     els.msgInput.value = '';
+    els.msgInput.dispatchEvent(new Event('input'));
     attachmentsCtrl.clear();
     els.atPopup.classList.add('hidden');
     try {
@@ -1059,6 +1060,7 @@
   async function init() {
     window._sidebarSections = initCollapsibleSections();
     if (initSidebarResizer) initSidebarResizer();
+    if (initComposerResizer) initComposerResizer();
     const boot = await refreshBootstrap();
     applyTheme(boot.theme || 'light');
     if (state.conversations.length > 0) {

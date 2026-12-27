@@ -1051,8 +1051,34 @@ html.is-desktop .win11-titlebar {
 .composer-area {
   flex-shrink: 0;
   position: relative;
-  padding: 8px 20px 16px;
+  padding: 0 20px 16px;
   background: var(--bg-canvas);
+}
+
+.composer-resizer {
+  height: 10px;
+  cursor: row-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.composer-resizer::after {
+  content: "";
+  width: 40px;
+  height: 3px;
+  border-radius: 99px;
+  background: var(--border-line);
+  opacity: 0.7;
+  transition: background 0.14s ease, width 0.14s ease, opacity 0.14s ease;
+}
+
+.composer-resizer:hover::after,
+.composer-resizer.is-dragging::after {
+  background: var(--accent);
+  width: 64px;
+  opacity: 1;
 }
 
 .composer-area.is-dragover .composer-card {
@@ -1280,8 +1306,10 @@ html.is-desktop .win11-titlebar {
   border: none;
   background: transparent;
   line-height: 1.55;
-  min-height: 44px;
-  max-height: 160px;
+  height: var(--composer-input-h, auto);
+  min-height: 52px;
+  max-height: 52vh;
+  overflow-y: auto;
   outline: none;
 }
 

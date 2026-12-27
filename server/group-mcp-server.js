@@ -42,6 +42,8 @@ function callHub(method, pathname, bodyObj = null) {
         method,
         headers: {
           'x-hub-mcp-token': MCP_TOKEN,
+          'x-hub-mcp-conv': CONV_ID,
+          'x-hub-mcp-agent': AGENT_ID,
           ...(bodyStr !== null
             ? {
                 'Content-Type': 'application/json',

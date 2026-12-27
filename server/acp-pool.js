@@ -12,6 +12,8 @@ const { runDshTurn, getDshCapabilities, abortDshConversation, resetDshConversati
 const { decryptSecret } = require('./secret-vault');
 
 const IDLE_TIMEOUT_MS = 20 * 60 * 1000;
+const PROMPT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
+const PROMPT_MAX_TOTAL_TIMEOUT_MS = 20 * 60 * 1000;
 const FATAL_STDERR_RE = /(AI_APICallError:[^\n"]+|Free usage limit reached[^\n"]*|Authentication required[^\n"]*|quota reached[^\n"]*|no longer supported[^\n"]*|muse:\s*sign-in[^\n"]*)/i;
 const ELECTRON_ENV_KEYS = [
   'ELECTRON_RUN_AS_NODE',
@@ -269,12 +271,19 @@ class AcpSessionWorker {
         // Portable fallback: if user's machine doesn't have Node.js installed, reuse bundled Electron binary as Node
         const hasRealNode = Boolean(sysNode && fs.existsSync(sysNode) && /node(\.exe)?$/i.test(path.basename(sysNode)));
         const mcpCommand = hasRealNode ? sysNode : process.execPath;
-        const mcpEnv = [
+      if (this.proc.stdin) {
+        this.proc.stdin.on('error', () => {});
+      }
+      const mcpTokenForAgent =
+        this.mcpBridge && typeof this.mcpBridge.signToken === 'function'
+          ? this.mcpBridge.signToken(this.convId, this.agent.id)
+          : this.mcpBridge && this.mcpBridge.mcpToken;
+      const mcpEnv = [
           { name: 'AI_HUB_URL', value: this.mcpBridge.hubUrl },
           { name: 'AI_HUB_CONV_ID', value: this.convId },
           { name: 'AI_HUB_AGENT_ID', value: this.agent.id },
           { name: 'AI_HUB_AGENT_NAME', value: this.agent.name },
-          { name: 'AI_HUB_MCP_TOKEN', value: this.mcpBridge.mcpToken },
+          { name: 'AI_HUB_MCP_TOKEN', value: mcpTokenForAgent || '' },
           { name: 'NO_PROXY', value: '127.0.0.1,localhost' },
           { name: 'no_proxy', value: '127.0.0.1,localhost' },
         ];
@@ -448,18 +457,21 @@ class AcpSessionWorker {
         return reject(new Error(`${this.agent.name} 进程未就绪`));
       }
       const id = this.nextId++;
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(formatFriendlyAgentError(this.agent, `${this.agent.name} 响应超时 (${method})`, this.stderrBuf)));
-      }, timeoutMs);
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(formatFriendlyAgentError(this.agent, `${this.agent.name} 响应超时 (${method})`, this.stderrBuf)));
+            }, timeoutMs)
+          : null;
 
       this.pending.set(id, {
         resolve: (val) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve(val);
         },
         reject: (err) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           reject(err);
         },
       });
@@ -478,6 +490,7 @@ class AcpSessionWorker {
       const m = text.match(FATAL_STDERR_RE);
       if (m) {
         const turn = this.activeTurn;
+        if (turn.clearTimers) turn.clearTimers();
         this.activeTurn = null;
         const friendly = formatFriendlyAgentError(this.agent, m[1].trim(), this.stderrBuf);
         turn.reject(new Error(friendly));
@@ -503,6 +516,7 @@ class AcpSessionWorker {
 
       // 1. Permission request with Workspace Boundary Guard (guide vs strict)
       if (msg.id !== undefined && msg.method === 'session/request_permission') {
+        if (this.activeTurn && this.activeTurn.touch) this.activeTurn.touch();
         const guardMode = typeof this.getGuardMode === 'function' ? this.getGuardMode() : 'guide';
         const check = checkPermissionPayload(msg.params, this.allowedRoot, guardMode);
         const options = (msg.params && msg.params.options) || [];
@@ -532,6 +546,7 @@ class AcpSessionWorker {
 
       // 2. Streaming notifications
       if (msg.method === 'session/update' && msg.params && msg.params.update && this.activeTurn) {
+        if (this.activeTurn.touch) this.activeTurn.touch();
         const u = msg.params.update;
         if (u.sessionUpdate === 'agent_message_chunk' && u.content && typeof u.content.text === 'string') {
           this.activeTurn.onChunk(u.content.text);
@@ -563,13 +578,60 @@ class AcpSessionWorker {
     }
   }
 
-  async prompt(text, { onChunk, onTool, onBlocked }) {
+  async prompt(text, { onChunk, onTool, onBlocked, inactivityTimeoutMs, maxTotalTimeoutMs } = {}) {
     await this.ensureReady();
     this._touchIdle();
 
+    const idleMs = inactivityTimeoutMs > 0 ? inactivityTimeoutMs : PROMPT_INACTIVITY_TIMEOUT_MS;
+    const totalMs = maxTotalTimeoutMs > 0 ? maxTotalTimeoutMs : PROMPT_MAX_TOTAL_TIMEOUT_MS;
+
     return new Promise((resolve, reject) => {
       let fullText = '';
+      let settled = false;
+      let inactivityTimer = null;
+      let maxTimer = null;
+
+      const clearTimers = () => {
+        if (inactivityTimer) {
+          clearTimeout(inactivityTimer);
+          inactivityTimer = null;
+        }
+        if (maxTimer) {
+          clearTimeout(maxTimer);
+          maxTimer = null;
+        }
+      };
+
+      const onTimeout = (reason) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        this.activeTurn = null;
+        try {
+          if (this.proc && this.proc.stdin && this.proc.stdin.writable && this.sessionId) {
+            this.proc.stdin.write(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/cancel',
+                params: { sessionId: this.sessionId },
+              }) + '\n'
+            );
+          }
+        } catch (_e) {}
+        this.dispose();
+        reject(new Error(formatFriendlyAgentError(this.agent, `${this.agent.name} 响应超时 (${reason})`, this.stderrBuf)));
+      };
+
+      const touch = () => {
+        if (settled) return;
+        this._touchIdle();
+        if (inactivityTimer) clearTimeout(inactivityTimer);
+        inactivityTimer = setTimeout(() => onTimeout('长时间无新进展'), idleMs);
+      };
+
       this.activeTurn = {
+        touch,
+        clearTimers,
         onChunk: (delta) => {
           fullText += delta;
           if (onChunk) onChunk(delta, fullText);
@@ -580,8 +642,16 @@ class AcpSessionWorker {
         onBlocked: (blockedPath) => {
           if (onBlocked) onBlocked(blockedPath);
         },
-        reject,
+        reject: (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimers();
+          reject(err);
+        },
       };
+
+      touch();
+      maxTimer = setTimeout(() => onTimeout('已达单轮最长等待上限'), totalMs);
 
       this._rpc(
         'session/prompt',
@@ -589,17 +659,21 @@ class AcpSessionWorker {
           sessionId: this.sessionId,
           prompt: [{ type: 'text', text }],
         },
-        240000
+        0
       )
         .then((res) => {
-          if (!this.activeTurn) return;
+          if (settled || !this.activeTurn) return;
+          settled = true;
+          clearTimers();
           const usage = this.activeTurn.lastUsage || null;
           this.activeTurn = null;
           this.turnCount += 1;
           resolve({ text: fullText, stopReason: res && res.stopReason, usage, sessionId: this.sessionId });
         })
         .catch((err) => {
-          if (!this.activeTurn) return;
+          if (settled || !this.activeTurn) return;
+          settled = true;
+          clearTimers();
           this.activeTurn = null;
           reject(err);
         });
@@ -607,6 +681,10 @@ class AcpSessionWorker {
   }
 
   dispose() {
+    if (this.activeTurn && this.activeTurn.clearTimers) {
+      this.activeTurn.clearTimers();
+    }
+    this.activeTurn = null;
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -623,6 +701,8 @@ class AcpSessionWorker {
     }
     this.sessionId = null;
     this.readyPromise = null;
+    this.turnCount = 0;
+    this.resumedFromDisk = false;
   }
 }
 
@@ -1053,6 +1133,17 @@ class RunnerPool {
       const cliKey = `${convId}::${agent.id}`;
       this.activeClis.set(cliKey, proc);
 
+      let settled = false;
+      const cliTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        this.activeClis.delete(cliKey);
+        try {
+          if (proc.pid) spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
+        } catch (_e) {}
+        reject(new Error(`${agent.name} 执行超时（超过 5 分钟未退出）`));
+      }, 300000);
+
       let fullText = '';
       let errText = '';
       proc.stdout.on('data', (d) => {
@@ -1065,6 +1156,9 @@ class RunnerPool {
         errText += stripAnsi(d.toString('utf8'));
       });
       proc.on('exit', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(cliTimer);
         this.activeClis.delete(cliKey);
         if (code === 0 || fullText.trim().length > 0) {
           resolve({ text: fullText.trim() });
@@ -1164,6 +1258,7 @@ class RunnerPool {
       env: isolatedEnv,
       windowsHide: true,
     });
+    if (proc.stdin) proc.stdin.on('error', () => {});
 
     const killAuthProc = () => {
       try {
@@ -1218,10 +1313,10 @@ class RunnerPool {
           // Explicitly open authUrl in the user's default browser when WorkBuddy emits _codebuddy.ai/authUrl
           if (msg.method === '_codebuddy.ai/authUrl' && msg.params && msg.params.authUrl && !authUrlOpened) {
             authUrlOpened = true;
-            const url = String(msg.params.authUrl);
-            if (/^https:\/\//i.test(url)) {
+            const url = String(msg.params.authUrl).trim();
+            if (/^https:\/\/[^\s"'&|<>^`]+$/i.test(url)) {
               if (process.platform === 'win32') {
-                spawn('cmd.exe', ['/d', '/s', '/c', 'start', '', url], {
+                spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], {
                   detached: true,
                   stdio: 'ignore',
                   windowsHide: true,
