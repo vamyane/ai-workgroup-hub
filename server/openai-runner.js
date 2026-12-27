@@ -166,7 +166,7 @@ async function runOpenAiTurn({ baseUrl, apiKey, model, effort, promptText, attac
 
   const userContent = buildMultimodalUserContent(promptText, attachments);
   const messages = Array.isArray(history) && history.length > 0
-    ? history
+    ? [...history, { role: 'user', content: userContent }]
     : [{ role: 'user', content: userContent }];
 
   const payload = {

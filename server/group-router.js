@@ -3,12 +3,13 @@
 const { resolveRootBoundary, snapshotDirMtimes, diffSnapshots } = require('./workspace-guard');
 
 class GroupRouter {
-  constructor({ agents, store, pool, usageLedger, broadcast }) {
+  constructor({ agents, store, pool, usageLedger, sessionStore, broadcast }) {
     this.agents = agents;
     this.agentsMap = new Map(agents.map((a) => [a.id, a]));
     this.store = store;
     this.pool = pool;
     this.usageLedger = usageLedger || null;
+    this.sessionStore = sessionStore || null;
     this.broadcast = broadcast;
     this.runningConvs = new Map();
     this.primedSessions = new Set();
@@ -16,26 +17,102 @@ class GroupRouter {
     this.mcpPostedThisTurn = new Map(); // `${convId}::${agentId}` -> last text posted via MCP
   }
 
-  _markSeen(conv, agentId) {
+  _getCurrentTopicMessages(conv, excludeIds = null) {
+    const msgs = conv.messages || [];
+    let startIdx = 0;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i] && msgs[i].role === 'topic_divider') {
+        startIdx = i + 1;
+        break;
+      }
+    }
+    return msgs.slice(startIdx).filter((m) => {
+      if (!m || m.role === 'system' || m.role === 'topic_divider') return false;
+      if (m.status === 'streaming' || m.status === 'error') return false;
+      if (!m.text || !m.text.trim()) return false;
+      if (excludeIds && excludeIds.has(m.id)) return false;
+      return true;
+    });
+  }
+
+  _markSeen(conv, agentId, msgIds = null) {
     const key = `${conv.id}::${agentId}`;
     let set = this.lastSeenMsgIds.get(key);
     if (!set) {
       set = new Set();
       this.lastSeenMsgIds.set(key, set);
     }
-    for (const m of conv.messages || []) {
-      if (m && m.id) set.add(m.id);
+    let lastId = '';
+    if (Array.isArray(msgIds)) {
+      for (const id of msgIds) {
+        if (id) {
+          set.add(id);
+          lastId = id;
+        }
+      }
+    } else {
+      for (const m of conv.messages || []) {
+        if (m && m.id && m.status !== 'streaming' && m.status !== 'error') {
+          set.add(m.id);
+          lastId = m.id;
+        }
+      }
+    }
+    if (this.sessionStore && typeof this.sessionStore.markDelivered === 'function') {
+      const prev = this.sessionStore.get(conv.id, agentId);
+      const effectiveLastId = lastId || (prev && prev.lastSeenMsgId) || '';
+      this.sessionStore.markDelivered(conv.id, agentId, {
+        primed: true,
+        lastSeenMsgId: effectiveLastId,
+      });
     }
   }
 
-  _getUnseenMessages(conv, agentId) {
+  _getUnseenMessages(conv, agentId, hasPriorContext = true, excludeIds = null) {
     const key = `${conv.id}::${agentId}`;
+    const valid = this._getCurrentTopicMessages(conv, excludeIds);
+    if (!hasPriorContext) return valid.slice(-12);
+
     const seen = this.lastSeenMsgIds.get(key);
-    const valid = (conv.messages || []).filter(
-      (m) => m.role !== 'system' && m.role !== 'topic_divider' && m.text && m.text.trim()
-    );
-    if (!seen || seen.size === 0) return valid.slice(-10);
-    return valid.filter((m) => !seen.has(m.id));
+    if (seen && seen.size > 0) {
+      return valid.filter((m) => !seen.has(m.id));
+    }
+
+    const saved =
+      this.sessionStore && typeof this.sessionStore.get === 'function'
+        ? this.sessionStore.get(conv.id, agentId)
+        : null;
+    if (saved && saved.lastSeenMsgId) {
+      const idx = valid.findIndex((m) => m.id === saved.lastSeenMsgId);
+      if (idx !== -1) return valid.slice(idx + 1);
+      return valid.slice(-6);
+    }
+    return valid.slice(-10);
+  }
+
+  _buildOpenAiHistory(conv, isGroup, agent, excludeIds = null) {
+    const valid = this._getCurrentTopicMessages(conv, excludeIds);
+    // Exclude the latest triggering user message; openai-runner appends current userContent + attachments
+    const lastIdx = valid.length - 1;
+    const prior = lastIdx >= 0 && valid[lastIdx].role === 'user' ? valid.slice(0, lastIdx) : valid;
+    const slice = prior.slice(-14);
+    const out = [];
+    let totalChars = 0;
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const m = slice[i];
+      const text = String(m.text || '').trim().slice(0, 2000);
+      if (!text) continue;
+      if (totalChars + text.length > 14000 && out.length > 0) break;
+      totalChars += text.length;
+      if (isGroup) {
+        const isSelf = m.role === 'agent' && m.agentId === agent.id;
+        const speaker = m.role === 'user' ? '用户' : m.senderName || m.agentId || 'AI';
+        out.unshift({ role: isSelf ? 'assistant' : 'user', content: isSelf ? text : `${speaker}：${text}` });
+      } else {
+        out.unshift({ role: m.role === 'user' ? 'user' : 'assistant', content: text });
+      }
+    }
+    return out;
   }
 
   listGroupMembersForMcp(convId) {
@@ -109,18 +186,29 @@ class GroupRouter {
   stopConversation(convId) {
     const state = this.runningConvs.get(convId);
     if (state) state.cancelled = true;
-    this.pool.resetConversationSessions(convId);
+    if (typeof this.pool.abortConversationTurns === 'function') {
+      this.pool.abortConversationTurns(convId);
+    } else {
+      this.pool.resetConversationSessions(convId);
+    }
     this.runningConvs.delete(convId);
     this.broadcast('conv_state', { convId, running: null });
   }
 
   resetConversation(convId) {
-    this.stopConversation(convId);
+    const state = this.runningConvs.get(convId);
+    if (state) state.cancelled = true;
+    this.pool.resetConversationSessions(convId);
+    this.runningConvs.delete(convId);
+    this.broadcast('conv_state', { convId, running: null });
     for (const key of [...this.primedSessions]) {
       if (key.startsWith(`${convId}::`)) this.primedSessions.delete(key);
     }
     for (const key of [...this.lastSeenMsgIds.keys()]) {
       if (key.startsWith(`${convId}::`)) this.lastSeenMsgIds.delete(key);
+    }
+    if (this.sessionStore && typeof this.sessionStore.clearConversation === 'function') {
+      this.sessionStore.clearConversation(convId);
     }
   }
 
@@ -136,6 +224,9 @@ class GroupRouter {
   resetAllPrimed() {
     this.primedSessions.clear();
     this.lastSeenMsgIds.clear();
+    if (this.sessionStore && typeof this.sessionStore.clearAllPrimed === 'function') {
+      this.sessionStore.clearAllPrimed();
+    }
   }
 
   extractMentions(text, allowedIds, excludeId = null) {
@@ -211,40 +302,69 @@ class GroupRouter {
     this.broadcast('conv_state', { convId: conv.id, running: runState });
 
     const allowedRoot = resolveRootBoundary(conv.workspaceDir, this.store.state.unifiedRootDir);
-    const primeKey = `${conv.id}::${agent.id}`;
     const persona = (this.store.state.personas && this.store.state.personas[agent.id]) || '';
     const isWebAgent = agent.mode === 'gemini-web' || agent.mode === 'web-bridge';
-    let finalPrompt = userText || '请查看我发送的附件并回复。';
+    const baseUserPrompt = userText || '请查看我发送的附件并回复。';
 
     const localAttNote =
       !isWebAgent && attachments.length
         ? `\n\n【用户随消息发送的本地附件】\n${attachments.map((a) => `- ${a.name}（路径：${a.absPath}）`).join('\n')}`
         : '';
 
-    if (isWebAgent) {
-      if (!this.primedSessions.has(primeKey)) {
-        const parts = [];
+    const saved =
+      this.sessionStore && typeof this.sessionStore.get === 'function'
+        ? this.sessionStore.get(conv.id, agent.id)
+        : null;
+    const primeKey = `${conv.id}::${agent.id}`;
+    const alreadyPrimedFlag = this.primedSessions.has(primeKey) || Boolean(saved && saved.primed);
+
+    const promptBuilder = (hasPriorContext, excludeIds) => {
+      if (hasPriorContext && alreadyPrimedFlag) {
+        return `${baseUserPrompt}${localAttNote}`;
+      }
+      // Fresh / unresumed session: inject persona/workspace + compact recap of current topic
+      const topicMsgs = this._getCurrentTopicMessages(conv, excludeIds);
+      const lastIdx = topicMsgs.length - 1;
+      const priorMsgs = lastIdx >= 0 && topicMsgs[lastIdx].role === 'user' ? topicMsgs.slice(0, lastIdx) : topicMsgs;
+      const recapLines = [];
+      let recapChars = 0;
+      for (let i = priorMsgs.length - 1; i >= Math.max(0, priorMsgs.length - 8); i--) {
+        const m = priorMsgs[i];
+        const speaker = m.role === 'user' ? '用户' : m.senderName || agent.name;
+        const snippet = String(m.text || '').trim().slice(0, 800);
+        if (!snippet) continue;
+        if (recapChars + snippet.length > 6000 && recapLines.length > 0) break;
+        recapChars += snippet.length;
+        recapLines.unshift(`${speaker}：${snippet}`);
+      }
+      const recapBlock = recapLines.length ? `[本话题此前对话记录]\n${recapLines.join('\n')}` : '';
+
+      const parts = [];
+      if (isWebAgent) {
         if (persona) parts.push(`【你的角色分工】\n${persona}`);
         if (agent.renamedFrom && agent.renamedFrom !== agent.name) {
           parts.push(`（后续请以「${agent.name}」这个称呼交流。）`);
         }
-        finalPrompt = parts.length ? `${parts.join('\n\n')}\n\n${finalPrompt}` : finalPrompt;
-        this.primedSessions.add(primeKey);
+        if (recapBlock) parts.push(recapBlock);
+        parts.push(baseUserPrompt);
+        return parts.join('\n\n');
       }
-    } else if (!this.primedSessions.has(primeKey)) {
-      const parts = [];
       if (persona) parts.push(`【你的角色分工】\n${persona}`);
       parts.push(`【当前称呼】你的名字是「${agent.name}」。`);
       parts.push(
         `默认产出目录：${conv.workspaceDir}（生成的文档、代码、素材请优先保存在此目录；需要参考电脑上已有项目时可自由读取）。`
       );
-      finalPrompt = `${parts.join('\n\n')}\n\n${finalPrompt}${localAttNote}`;
-      this.primedSessions.add(primeKey);
-    } else {
-      finalPrompt = `${finalPrompt}${localAttNote}`;
-    }
+      if (recapBlock) parts.push(recapBlock);
+      return `${parts.join('\n\n')}\n\n${baseUserPrompt}${localAttNote}`;
+    };
 
-    await this._executeAgentBubble(conv, agent, finalPrompt, runState, allowedRoot, attachments);
+    const openaiHistory =
+      agent.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, false, agent) : null;
+
+    await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
+      promptBuilder,
+      openaiHistory,
+    });
 
     if (this.runningConvs.get(conv.id) === runState) {
       this.runningConvs.delete(conv.id);
@@ -306,8 +426,14 @@ class GroupRouter {
         queue.map((agentId) => {
           const ag = this.agentsMap.get(agentId);
           if (!ag) return Promise.resolve();
-          const prompt = this._buildGroupPrompt(conv, ag, allowedRoot, attachments);
-          return this._executeAgentBubble(conv, ag, prompt, runState, allowedRoot, attachments);
+          const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
+            this._buildGroupPrompt(conv, ag, allowedRoot, attachments, hasPriorContext, excludeIds, onDeliveredSnap);
+          const openaiHistory =
+            ag.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, ag) : null;
+          return this._executeAgentBubble(conv, ag, null, runState, allowedRoot, attachments, {
+            promptBuilder,
+            openaiHistory,
+          });
         })
       );
       if (this.runningConvs.get(conv.id) === runState) {
@@ -336,8 +462,14 @@ class GroupRouter {
       runState.currentAgentId = agent.id;
       this.broadcast('conv_state', { convId: conv.id, running: { ...runState } });
 
-      const groupPrompt = this._buildGroupPrompt(conv, agent, allowedRoot, attachments);
-      const replyText = await this._executeAgentBubble(conv, agent, groupPrompt, runState, allowedRoot, attachments);
+      const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
+        this._buildGroupPrompt(conv, agent, allowedRoot, attachments, hasPriorContext, excludeIds, onDeliveredSnap);
+      const openaiHistory =
+        agent.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, agent) : null;
+      const replyText = await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
+        promptBuilder,
+        openaiHistory,
+      });
 
       if (runState.cancelled) break;
 
@@ -355,13 +487,25 @@ class GroupRouter {
     }
   }
 
-  _buildGroupPrompt(conv, agent, allowedRoot, attachments = []) {
+  _buildGroupPrompt(
+    conv,
+    agent,
+    allowedRoot,
+    attachments = [],
+    hasPriorContext = false,
+    excludeIds = null,
+    onDeliveredSnap = null
+  ) {
     const primeKey = `${conv.id}::${agent.id}`;
-    const isPrimed = this.primedSessions.has(primeKey);
+    const saved =
+      this.sessionStore && typeof this.sessionStore.get === 'function'
+        ? this.sessionStore.get(conv.id, agent.id)
+        : null;
+    const isPrimed = Boolean(hasPriorContext && (this.primedSessions.has(primeKey) || (saved && saved.primed)));
     const isWebAgent = agent.mode === 'gemini-web' || agent.mode === 'web-bridge';
     const hasMcp = Boolean(agent.mode === 'acp' && this.pool && typeof this.pool.hasMcpBridge === 'function' && this.pool.hasMcpBridge());
 
-    const unseen = this._getUnseenMessages(conv, agent.id);
+    const unseen = this._getUnseenMessages(conv, agent.id, isPrimed, excludeIds);
     const transcript = unseen
       .map((m) => {
         const speaker = m.role === 'user' ? '用户' : m.senderName || m.agentId;
@@ -374,15 +518,17 @@ class GroupRouter {
         ? `\n附件：${attachments.map((a) => `${a.name} (${a.absPath})`).join('、')}`
         : '';
 
-    this._markSeen(conv, agent.id);
+    // Snapshot delivered message IDs; commit them ONLY after runTurn succeeds
+    if (typeof onDeliveredSnap === 'function') {
+      onDeliveredSnap(unseen.map((m) => m.id).filter(Boolean));
+    }
     this.mcpPostedThisTurn.delete(primeKey);
 
-    // Subsequent turns: ONLY send clean incremental chat lines — zero boilerplate!
+    // Subsequent turns with live/resumed session: ONLY send clean incremental chat lines!
     if (isPrimed) {
       return `${transcript || '请继续跟进。'}${attHint}`;
     }
 
-    this.primedSessions.add(primeKey);
     const memberNames = conv.members
       .map((id) => {
         const a = this.agentsMap.get(id);
@@ -410,7 +556,7 @@ class GroupRouter {
     return `${headerLines.join('\n')}\n\n${transcript}${attHint}`;
   }
 
-  async _executeAgentBubble(conv, agent, promptText, runState, allowedRoot, attachments = []) {
+  async _executeAgentBubble(conv, agent, promptText, runState, allowedRoot, attachments = [], opts = {}) {
     const bubble = this.store.appendMessage(conv.id, {
       role: 'agent',
       agentId: agent.id,
@@ -425,6 +571,15 @@ class GroupRouter {
     const beforeSnap = snapshotDirMtimes(allowedRoot);
     const blockedPaths = [];
     let lastBroadcast = 0;
+    let deliveredIdsSnap = [];
+    const excludeIds = new Set([bubble.id]);
+    const wrappedPromptBuilder =
+      typeof opts.promptBuilder === 'function'
+        ? (hasPriorContext) =>
+            opts.promptBuilder(hasPriorContext, excludeIds, (ids) => {
+              deliveredIdsSnap = Array.isArray(ids) ? ids : [];
+            })
+        : null;
 
     try {
       const result = await this.pool.runTurn({
@@ -434,6 +589,8 @@ class GroupRouter {
         cwd: conv.workspaceDir,
         allowedRoot,
         promptText,
+        promptBuilder: wrappedPromptBuilder,
+        openaiHistory: opts.openaiHistory || null,
         attachments,
         onChunk: (_delta, fullText) => {
           if (runState.cancelled) return;
@@ -497,8 +654,11 @@ class GroupRouter {
           : blockedPaths.length > 0
           ? `操作被目录守卫拦截（路径：${blockedPaths.slice(0, 2).join('、')}），因此未完成回复。`
           : '（已完成操作，无额外文本输出）');
+      this.primedSessions.add(`${conv.id}::${agent.id}`);
       if (conv.type === 'group') {
-        this._markSeen(conv, agent.id);
+        this._markSeen(conv, agent.id, [...deliveredIdsSnap, bubble.id]);
+      } else if (this.sessionStore && typeof this.sessionStore.markDelivered === 'function') {
+        this.sessionStore.markDelivered(conv.id, agent.id, { primed: true, lastSeenMsgId: bubble.id });
       }
       if (this.usageLedger) {
         this.usageLedger.recordUsage({

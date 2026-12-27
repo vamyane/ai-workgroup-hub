@@ -12,6 +12,7 @@ const { RunnerPool } = require('./acp-pool');
 const { GroupRouter } = require('./group-router');
 const { BrowserRegistry } = require('./browser-registry');
 const { UsageLedger } = require('./usage-ledger');
+const { SessionStore } = require('./session-store');
 const { WorkflowModsStore, instantiateGroupFromMod } = require('./workflow-mods');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -74,6 +75,7 @@ function createHubServer() {
   const dataDir = process.env.AI_HUB_DATA_DIR || path.join(__dirname, '..', 'data');
   const browserRegistry = new BrowserRegistry(dataDir);
   const usageLedger = new UsageLedger(dataDir);
+  const sessionStore = new SessionStore(dataDir);
   const modsStore = new WorkflowModsStore(dataDir);
   const sseClients = new Set();
   const mcpToken = crypto.randomBytes(18).toString('hex');
@@ -93,6 +95,7 @@ function createHubServer() {
     browserRegistry,
     onActivity: (status) => broadcast('agent_activity', status),
     getGuardMode: () => (store.state.workspaceGuardMode === 'strict' ? 'strict' : 'guide'),
+    sessionStore,
   });
 
   const router = new GroupRouter({
@@ -100,6 +103,7 @@ function createHubServer() {
     store,
     pool,
     usageLedger,
+    sessionStore,
     broadcast,
   });
 

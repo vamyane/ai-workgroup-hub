@@ -8,7 +8,7 @@ const { buildIsolatedEnv, checkPermissionPayload } = require('./workspace-guard'
 const { fetchModels, runOpenAiTurn } = require('./openai-runner');
 const { runGeminiWebTurn, probeGeminiWebCapabilities } = require('./gemini-web-bridge');
 const { runWebChatTurn } = require('./web-chat-bridge');
-const { runDshTurn, getDshCapabilities, resetDshConversation, evictDshAgent } = require('./dsh-runner');
+const { runDshTurn, getDshCapabilities, abortDshConversation, resetDshConversation, resetDshAgentSession, evictDshAgent } = require('./dsh-runner');
 const { decryptSecret } = require('./secret-vault');
 
 const IDLE_TIMEOUT_MS = 20 * 60 * 1000;
@@ -133,8 +133,30 @@ function parseCapabilities(sessionRes) {
   };
 }
 
+function isSameDir(a, b) {
+  if (!a || !b) return true;
+  try {
+    return path.resolve(String(a)).toLowerCase() === path.resolve(String(b)).toLowerCase();
+  } catch (_e) {
+    return String(a) === String(b);
+  }
+}
+
 class AcpSessionWorker {
-  constructor(agent, cwd, allowedRoot, { convId = '', isGroup = false, mcpBridge = null, getGuardMode = null } = {}) {
+  constructor(
+    agent,
+    cwd,
+    allowedRoot,
+    {
+      convId = '',
+      isGroup = false,
+      mcpBridge = null,
+      getGuardMode = null,
+      savedSessionId = '',
+      cachedCapabilities = null,
+      onSessionReady = null,
+    } = {}
+  ) {
     this.agent = agent;
     this.cwd = cwd;
     this.allowedRoot = allowedRoot || cwd;
@@ -142,6 +164,9 @@ class AcpSessionWorker {
     this.isGroup = Boolean(isGroup);
     this.mcpBridge = mcpBridge;
     this.getGuardMode = getGuardMode || (() => 'guide');
+    this.savedSessionId = savedSessionId || '';
+    this.cachedCapabilities = cachedCapabilities || null;
+    this.onSessionReady = onSessionReady || null;
     this.proc = null;
     this.sessionId = null;
     this.nextId = 1;
@@ -152,6 +177,12 @@ class AcpSessionWorker {
     this.idleTimer = null;
     this.capabilities = null;
     this.stderrBuf = '';
+    this.turnCount = 0;
+    this.resumedFromDisk = false;
+  }
+
+  get hasPriorContext() {
+    return this.turnCount > 0 || this.resumedFromDisk;
   }
 
   _touchIdle() {
@@ -214,7 +245,7 @@ class AcpSessionWorker {
       this.readyPromise = null;
     });
 
-    await this._rpc(
+    const initRes = await this._rpc(
       'initialize',
       {
         protocolVersion: 1,
@@ -222,6 +253,12 @@ class AcpSessionWorker {
         clientInfo: { name: 'AIChatHub', version: '1.2.0' },
       },
       35000
+    );
+
+    const supportsLoad = Boolean(
+      initRes &&
+        initRes.agentCapabilities &&
+        (initRes.agentCapabilities.loadSession || initRes.agentCapabilities.load_session)
     );
 
     let mcpServers = [];
@@ -255,44 +292,97 @@ class AcpSessionWorker {
       }
     }
 
-    let sessionRes;
-    try {
-      sessionRes = await this._rpc(
-        'session/new',
-        {
-          cwd: this.cwd,
-          mcpServers,
-        },
-        35000
-      );
-    } catch (err) {
-      // Graceful fallback if an ACP runtime rejects custom mcpServers
-      if (mcpServers.length > 0) {
+    let sessionRes = null;
+    this.resumedFromDisk = false;
+
+    if (supportsLoad && this.savedSessionId) {
+      try {
+        sessionRes = await this._rpc(
+          'session/load',
+          {
+            sessionId: this.savedSessionId,
+            cwd: this.cwd,
+            mcpServers,
+          },
+          35000
+        );
+        // Some ACP runtimes (e.g. WorkBuddy) omit sessionId in session/load response
+        this.sessionId = (sessionRes && sessionRes.sessionId) || this.savedSessionId;
+        this.resumedFromDisk = true;
+      } catch (_loadErr) {
+        // Session may have expired or runtime doesn't persist empty sessions (e.g. Doubao -32002)
+        this.savedSessionId = '';
+        this.sessionId = null;
+        this.resumedFromDisk = false;
+        sessionRes = null;
+      }
+    }
+
+    if (!this.sessionId) {
+      try {
         sessionRes = await this._rpc(
           'session/new',
           {
             cwd: this.cwd,
-            mcpServers: [],
+            mcpServers,
           },
           35000
         );
-      } else {
-        throw err;
+      } catch (err) {
+        // Graceful fallback if an ACP runtime rejects custom mcpServers
+        if (mcpServers.length > 0) {
+          sessionRes = await this._rpc(
+            'session/new',
+            {
+              cwd: this.cwd,
+              mcpServers: [],
+            },
+            35000
+          );
+        } else {
+          throw err;
+        }
       }
+      this.sessionId = sessionRes && sessionRes.sessionId;
+      this.resumedFromDisk = false;
     }
 
-    this.sessionId = sessionRes && sessionRes.sessionId;
     if (!this.sessionId) {
       throw new Error(`${this.agent.name} 未返回有效的 ACP sessionId`);
     }
 
-    this.capabilities = parseCapabilities(sessionRes);
+    const parsed = parseCapabilities(sessionRes);
+    if (this.resumedFromDisk && parsed.models.length === 0 && this.cachedCapabilities) {
+      this.capabilities = {
+        ...this.cachedCapabilities,
+        ...parsed,
+        modelConfigId: parsed.modelConfigId || this.cachedCapabilities.modelConfigId || null,
+        models: parsed.models.length > 0 ? parsed.models : this.cachedCapabilities.models || [],
+        currentModel: parsed.currentModel || this.cachedCapabilities.currentModel || '',
+        effortConfigId: parsed.effortConfigId || this.cachedCapabilities.effortConfigId || null,
+        efforts: parsed.efforts.length > 0 ? parsed.efforts : this.cachedCapabilities.efforts || [],
+        currentEffort: parsed.currentEffort || this.cachedCapabilities.currentEffort || '',
+        contextConfigId: parsed.contextConfigId || this.cachedCapabilities.contextConfigId || null,
+        contextOptions:
+          parsed.contextOptions.length > 0 ? parsed.contextOptions : this.cachedCapabilities.contextOptions || [],
+        maxContextValue: parsed.maxContextValue || this.cachedCapabilities.maxContextValue || '',
+        currentContext: parsed.currentContext || this.cachedCapabilities.currentContext || '',
+      };
+    } else {
+      this.capabilities = parsed;
+    }
 
-    // Apply configured default model & reasoning effort automatically
-    if (this.agent.defaultModel) {
+    if (typeof this.onSessionReady === 'function') {
+      try {
+        this.onSessionReady(this.sessionId, this.resumedFromDisk);
+      } catch (_e) {}
+    }
+
+    // Apply configured default model & reasoning effort only when different from current
+    if (this.agent.defaultModel && this.agent.defaultModel !== this.capabilities.currentModel) {
       await this.applyOption('model', this.agent.defaultModel);
     }
-    if (this.agent.defaultEffort) {
+    if (this.agent.defaultEffort && this.agent.defaultEffort !== this.capabilities.currentEffort) {
       await this.applyOption('effort', this.agent.defaultEffort);
     }
     // Automatically lock context window to maximum supported size (e.g., WorkBuddy 960K)
@@ -505,7 +595,8 @@ class AcpSessionWorker {
           if (!this.activeTurn) return;
           const usage = this.activeTurn.lastUsage || null;
           this.activeTurn = null;
-          resolve({ text: fullText, stopReason: res && res.stopReason, usage });
+          this.turnCount += 1;
+          resolve({ text: fullText, stopReason: res && res.stopReason, usage, sessionId: this.sessionId });
         })
         .catch((err) => {
           if (!this.activeTurn) return;
@@ -540,18 +631,20 @@ function stripAnsi(str) {
 }
 
 class RunnerPool {
-  constructor(agentsMap, dataDir, { browserRegistry, onActivity, getGuardMode } = {}) {
+  constructor(agentsMap, dataDir, { browserRegistry, onActivity, getGuardMode, sessionStore } = {}) {
     this.agentsMap = agentsMap;
     this.dataDir = dataDir || process.env.AI_HUB_DATA_DIR || require('path').join(__dirname, '..', 'data');
     this.browserRegistry = browserRegistry || null;
     this.onActivity = onActivity || null;
     this.getGuardMode = getGuardMode || (() => 'guide');
+    this.sessionStore = sessionStore || null;
     this.workers = new Map();
     this.activeClis = new Map();
     this.activeAborts = new Map();
     this.capCache = new Map();
     this.activeAgents = new Map(); // agentId -> { convId, since }
     this.agentHealth = new Map(); // agentId -> 'ready' | 'needs_auth' | 'offline'
+    this.webPrimedThisRun = new Set(); // `${convId}::${agentId}`
     this.mcpBridge = null; // { hubUrl, mcpToken }
   }
 
@@ -586,12 +679,16 @@ class RunnerPool {
   }
 
   resetAgentSession(convId, agentId) {
-    resetDshConversation(convId);
+    resetDshAgentSession(convId, agentId, this.sessionStore);
     for (const [key, worker] of this.workers.entries()) {
       if (key.startsWith(`${convId}::${agentId}::`)) {
         worker.dispose();
         this.workers.delete(key);
       }
+    }
+    this.webPrimedThisRun.delete(`${convId}::${agentId}`);
+    if (this.sessionStore && typeof this.sessionStore.clearEntry === 'function') {
+      this.sessionStore.clearEntry(convId, agentId);
     }
   }
 
@@ -601,12 +698,18 @@ class RunnerPool {
 
   evictAgent(agentId) {
     this.capCache.delete(agentId);
-    evictDshAgent(agentId);
+    evictDshAgent(agentId, this.sessionStore);
     for (const [key, worker] of this.workers.entries()) {
       if (key.includes(`::${agentId}::`)) {
         worker.dispose();
         this.workers.delete(key);
       }
+    }
+    for (const key of [...this.webPrimedThisRun]) {
+      if (key.endsWith(`::${agentId}`)) this.webPrimedThisRun.delete(key);
+    }
+    if (this.sessionStore && typeof this.sessionStore.clearAgent === 'function') {
+      this.sessionStore.clearAgent(agentId);
     }
   }
 
@@ -717,7 +820,20 @@ class RunnerPool {
     }
   }
 
-  async runTurn({ convId, isGroup = false, agentId, cwd, allowedRoot, promptText, attachments, onChunk, onTool, onBlocked }) {
+  async runTurn({
+    convId,
+    isGroup = false,
+    agentId,
+    cwd,
+    allowedRoot,
+    promptText,
+    promptBuilder,
+    openaiHistory,
+    attachments,
+    onChunk,
+    onTool,
+    onBlocked,
+  }) {
     const agent = this.agentsMap.get(agentId);
     if (!agent) throw new Error(`未知 AI: ${agentId}`);
 
@@ -725,7 +841,21 @@ class RunnerPool {
     this._emitActivity();
 
     try {
-      const res = await this._runTurnInner({ convId, isGroup, agent, agentId, cwd, allowedRoot, promptText, attachments, onChunk, onTool, onBlocked });
+      const res = await this._runTurnInner({
+        convId,
+        isGroup,
+        agent,
+        agentId,
+        cwd,
+        allowedRoot,
+        promptText,
+        promptBuilder,
+        openaiHistory,
+        attachments,
+        onChunk,
+        onTool,
+        onBlocked,
+      });
       this.agentHealth.set(agentId, 'ready');
       return res;
     } catch (err) {
@@ -741,14 +871,31 @@ class RunnerPool {
     }
   }
 
-  async _runTurnInner({ convId, isGroup = false, agent, agentId, cwd, allowedRoot, promptText, attachments, onChunk, onTool, onBlocked }) {
+  async _runTurnInner({
+    convId,
+    isGroup = false,
+    agent,
+    agentId,
+    cwd,
+    allowedRoot,
+    promptText,
+    promptBuilder,
+    openaiHistory,
+    attachments,
+    onChunk,
+    onTool,
+    onBlocked,
+  }) {
     if (agent.mode === 'gemini-web') {
       const ctrl = new AbortController();
-      this.activeAborts.set(`${convId}::${agentId}`, ctrl);
+      const webKey = `${convId}::${agentId}`;
+      this.activeAborts.set(webKey, ctrl);
       try {
+        const hasPrior = this.webPrimedThisRun.has(webKey);
+        const resolvedPrompt = typeof promptBuilder === 'function' ? promptBuilder(hasPrior) : promptText;
         const webMode = agent.defaultWebMode === 'task' ? 'task' : agent.defaultEffort === 'task' ? 'task' : 'chat';
         const thinkingLevel = webMode !== 'task' && ['low', 'medium', 'high'].includes(agent.defaultEffort) ? agent.defaultEffort : '';
-        return await runGeminiWebTurn({
+        const res = await runGeminiWebTurn({
           dataDir: this.dataDir,
           cwd,
           browserRegistry: this.browserRegistry,
@@ -756,21 +903,26 @@ class RunnerPool {
           model: agent.defaultModel || '',
           thinkingLevel,
           attachments,
-          promptText,
+          promptText: resolvedPrompt,
           onChunk,
           onTool,
           signal: ctrl.signal,
         });
+        this.webPrimedThisRun.add(webKey);
+        return res;
       } finally {
-        this.activeAborts.delete(`${convId}::${agentId}`);
+        this.activeAborts.delete(webKey);
       }
     }
 
     if (agent.mode === 'web-bridge') {
       const ctrl = new AbortController();
-      this.activeAborts.set(`${convId}::${agentId}`, ctrl);
+      const webKey = `${convId}::${agentId}`;
+      this.activeAborts.set(webKey, ctrl);
       try {
-        return await runWebChatTurn({
+        const hasPrior = this.webPrimedThisRun.has(webKey);
+        const resolvedPrompt = typeof promptBuilder === 'function' ? promptBuilder(hasPrior) : promptText;
+        const res = await runWebChatTurn({
           dataDir: this.dataDir,
           cwd,
           agentId,
@@ -779,13 +931,15 @@ class RunnerPool {
           webUrl: agent.webUrl || agent.baseUrl,
           agentName: agent.name,
           attachments,
-          promptText,
+          promptText: resolvedPrompt,
           onChunk,
           onTool,
           signal: ctrl.signal,
         });
+        this.webPrimedThisRun.add(webKey);
+        return res;
       } finally {
-        this.activeAborts.delete(`${convId}::${agentId}`);
+        this.activeAborts.delete(webKey);
       }
     }
 
@@ -799,7 +953,9 @@ class RunnerPool {
           cwd,
           allowedRoot,
           dataDir: this.dataDir,
+          sessionStore: this.sessionStore,
           promptText,
+          promptBuilder,
           onChunk,
           onTool,
           signal: ctrl.signal,
@@ -813,13 +969,16 @@ class RunnerPool {
       const ctrl = new AbortController();
       this.activeAborts.set(`${convId}::${agentId}`, ctrl);
       try {
+        const hasHistory = Boolean(Array.isArray(openaiHistory) && openaiHistory.length > 0);
+        const resolvedPrompt = typeof promptBuilder === 'function' ? promptBuilder(hasHistory) : promptText;
         return await runOpenAiTurn({
           baseUrl: agent.baseUrl || agent.command,
           apiKey: decryptSecret(agent.apiKey || ''),
           model: agent.defaultModel,
           effort: agent.defaultEffort,
-          promptText,
+          promptText: resolvedPrompt,
           attachments,
+          history: openaiHistory,
           signal: ctrl.signal,
           onChunk,
         });
@@ -829,23 +988,40 @@ class RunnerPool {
     }
 
     if (agent.mode === 'cli-oneshot') {
-      return this._runOneshotCli({ convId, agent, cwd, allowedRoot, promptText, onChunk });
+      const resolvedPrompt = typeof promptBuilder === 'function' ? promptBuilder(false) : promptText;
+      return this._runOneshotCli({ convId, agent, cwd, allowedRoot, promptText: resolvedPrompt, onChunk });
     }
 
     const key = this._key(convId, agentId, cwd);
     let worker = this.workers.get(key);
     if (!worker) {
+      const saved =
+        this.sessionStore && typeof this.sessionStore.get === 'function'
+          ? this.sessionStore.get(convId, agentId)
+          : null;
+      const savedSessionId =
+        saved && saved.sessionId && isSameDir(saved.cwd, cwd) ? saved.sessionId : '';
       worker = new AcpSessionWorker(agent, cwd, allowedRoot, {
         convId,
         isGroup,
         mcpBridge: this.mcpBridge,
         getGuardMode: this.getGuardMode,
+        savedSessionId,
+        cachedCapabilities: this.capCache.get(agentId) || null,
+        onSessionReady: (sid) => {
+          if (this.sessionStore && typeof this.sessionStore.setSession === 'function') {
+            this.sessionStore.setSession(convId, agentId, { sessionId: sid, cwd });
+          }
+        },
       });
       this.workers.set(key, worker);
     } else {
       worker.allowedRoot = allowedRoot || cwd;
     }
-    const res = await worker.prompt(promptText, { onChunk, onTool, onBlocked });
+    await worker.ensureReady();
+    const resolvedPrompt =
+      typeof promptBuilder === 'function' ? promptBuilder(worker.hasPriorContext) : promptText;
+    const res = await worker.prompt(resolvedPrompt, { onChunk, onTool, onBlocked });
     if (worker.capabilities) {
       this.capCache.set(agentId, { mode: 'acp', ...worker.capabilities });
     }
@@ -899,8 +1075,35 @@ class RunnerPool {
     });
   }
 
+  abortConversationTurns(convId) {
+    abortDshConversation(convId);
+    for (const [key, worker] of this.workers.entries()) {
+      // Only tear down ACP workers currently executing a turn; keep idle workers & persisted sessions intact
+      if (key.startsWith(`${convId}::`) && worker.activeTurn) {
+        worker.dispose();
+        this.workers.delete(key);
+      }
+    }
+    for (const [key, proc] of this.activeClis.entries()) {
+      if (key.startsWith(`${convId}::`)) {
+        try {
+          if (proc.pid) spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
+        } catch (_e) {}
+        this.activeClis.delete(key);
+      }
+    }
+    for (const [key, ctrl] of this.activeAborts.entries()) {
+      if (key.startsWith(`${convId}::`)) {
+        try {
+          ctrl.abort();
+        } catch (_e) {}
+        this.activeAborts.delete(key);
+      }
+    }
+  }
+
   resetConversationSessions(convId) {
-    resetDshConversation(convId);
+    resetDshConversation(convId, this.sessionStore);
     for (const [key, worker] of this.workers.entries()) {
       if (key.startsWith(`${convId}::`)) {
         worker.dispose();
@@ -922,6 +1125,12 @@ class RunnerPool {
         } catch (_e) {}
         this.activeAborts.delete(key);
       }
+    }
+    for (const key of [...this.webPrimedThisRun]) {
+      if (key.startsWith(`${convId}::`)) this.webPrimedThisRun.delete(key);
+    }
+    if (this.sessionStore && typeof this.sessionStore.clearConversation === 'function') {
+      this.sessionStore.clearConversation(convId);
     }
   }
 

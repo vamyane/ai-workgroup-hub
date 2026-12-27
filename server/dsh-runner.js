@@ -106,7 +106,7 @@ function killProc(proc) {
   } catch (_e) {}
 }
 
-function resetDshConversation(convId) {
+function abortDshConversation(convId) {
   const prefix = `${convId}::`;
   for (const [key, proc] of activeProcs.entries()) {
     if (key.startsWith(prefix)) {
@@ -114,14 +114,35 @@ function resetDshConversation(convId) {
       activeProcs.delete(key);
     }
   }
+}
+
+function resetDshConversation(convId, sessionStore) {
+  abortDshConversation(convId);
+  const prefix = `${convId}::`;
   for (const key of [...sessionMap.keys()]) {
     if (key.startsWith(prefix)) {
       sessionMap.delete(key);
     }
   }
+  if (sessionStore && typeof sessionStore.clearConversation === 'function') {
+    sessionStore.clearConversation(convId);
+  }
 }
 
-function evictDshAgent(agentId) {
+function resetDshAgentSession(convId, agentId, sessionStore) {
+  const key = `${convId}::${agentId}`;
+  const proc = activeProcs.get(key);
+  if (proc) {
+    killProc(proc);
+    activeProcs.delete(key);
+  }
+  sessionMap.delete(key);
+  if (sessionStore && typeof sessionStore.clearEntry === 'function') {
+    sessionStore.clearEntry(convId, agentId);
+  }
+}
+
+function evictDshAgent(agentId, sessionStore) {
   const suffix = `::${agentId}`;
   for (const [key, proc] of activeProcs.entries()) {
     if (key.endsWith(suffix)) {
@@ -134,29 +155,40 @@ function evictDshAgent(agentId) {
       sessionMap.delete(key);
     }
   }
+  if (sessionStore && typeof sessionStore.clearAgent === 'function') {
+    sessionStore.clearAgent(agentId);
+  }
 }
 
-function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onChunk, onTool, signal }) {
+function isSameDir(a, b) {
+  if (!a || !b) return true;
+  try {
+    return path.resolve(String(a)).toLowerCase() === path.resolve(String(b)).toLowerCase();
+  } catch (_e) {
+    return String(a) === String(b);
+  }
+}
+
+function isMissingSessionError(text) {
+  return /session|unknown id|not found|ENOENT/i.test(String(text || ''));
+}
+
+function _execDshOnce({
+  dshCmd,
+  workDir,
+  allowedRoot,
+  agent,
+  patchPath,
+  key,
+  convId,
+  sessionStore,
+  existingSessionId,
+  actualPrompt,
+  onChunk,
+  onTool,
+  signal,
+}) {
   return new Promise((resolve, reject) => {
-    const dshCmd = agent && agent.command;
-    if (!dshCmd || !fs.existsSync(dshCmd)) {
-      return reject(new Error('未找到本机 DeepSeek Harness 命令行 (dsh.cmd)，请确认已安装 DeepSeek Harness。'));
-    }
-
-    const workDir = cwd && fs.existsSync(cwd) ? cwd : allowedRoot || process.cwd();
-    if (!fs.existsSync(workDir)) {
-      try {
-        fs.mkdirSync(workDir, { recursive: true });
-      } catch (_e) {}
-    }
-
-    const model = (agent && agent.defaultModel) || 'deepseek-flash';
-    const effort = (agent && agent.defaultEffort) || 'max';
-    const patchPath = ensurePatchFile(dataDir, model, effort);
-
-    const key = `${convId}::${agent.id}`;
-    const existingSessionId = sessionMap.get(key) || '';
-
     const dshArgs = [
       '--profile',
       'headless',
@@ -187,7 +219,10 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
         windowsHide: true,
       });
     } catch (err) {
-      return reject(new Error(`启动 DeepSeek Harness 失败：${err.message}`));
+      const wrapped = new Error(`启动 DeepSeek Harness 失败：${err.message}`);
+      wrapped.rawError = err.message;
+      wrapped.hadOutput = false;
+      return reject(wrapped);
     }
 
     activeProcs.set(key, proc);
@@ -199,6 +234,17 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
     let fullText = '';
     let lastUsage = null;
     let thinkingNotified = false;
+    let capturedSessionId = existingSessionId || '';
+    let hadOutput = false;
+
+    const persistSession = (sid) => {
+      if (!sid) return;
+      capturedSessionId = String(sid);
+      sessionMap.set(key, capturedSessionId);
+      if (sessionStore && typeof sessionStore.setSession === 'function') {
+        sessionStore.setSession(convId, agent.id, { sessionId: capturedSessionId, cwd: workDir });
+      }
+    };
 
     const finishResolve = (val) => {
       if (settled) return;
@@ -208,18 +254,25 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
       resolve(val);
     };
 
-    const finishReject = (err) => {
+    const finishReject = (err, rawError = '') => {
       if (settled) return;
       settled = true;
       activeProcs.delete(key);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      err.rawError = rawError || err.message || '';
+      err.hadOutput = hadOutput;
       reject(err);
     };
 
     const onAbort = () => {
       aborted = true;
       killProc(proc);
-      finishResolve({ text: fullText || '[已手动停止]' });
+      finishResolve({
+        text: fullText || '[已手动停止]',
+        usage: lastUsage,
+        sessionId: capturedSessionId,
+        aborted: true,
+      });
     };
 
     if (signal) {
@@ -232,8 +285,15 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
 
     const handleEvent = (ev) => {
       if (!ev || typeof ev !== 'object') return;
+      if (ev.type === 'error') {
+        const rawMsg = String(ev.message || (ev.error && ev.error.message) || '');
+        const errCode = String(ev.code || (ev.error && ev.error.code) || 'error');
+        killProc(proc);
+        finishReject(new Error(formatDshError(errCode, rawMsg)), `${errCode} ${rawMsg}`);
+        return;
+      }
       if (ev.type === 'session' && ev.sessionId) {
-        sessionMap.set(key, String(ev.sessionId));
+        persistSession(ev.sessionId);
         return;
       }
       if (ev.type === 'thinking') {
@@ -244,6 +304,7 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
         return;
       }
       if (ev.type === 'text' && typeof ev.text === 'string') {
+        if (ev.text.length > 0) hadOutput = true;
         fullText += ev.text;
         if (onChunk) onChunk(ev.text, fullText);
         return;
@@ -258,18 +319,15 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
         return;
       }
       if (ev.type === 'final') {
-        if (ev.sessionId) sessionMap.set(key, String(ev.sessionId));
+        if (ev.sessionId) persistSession(ev.sessionId);
         if (ev.reason && ev.reason.kind === 'error') {
           const errObj = ev.reason.error || {};
-          // If resuming an old session failed because it's missing, drop cached sessionId
-          if (/session/i.test(String(errObj.message || '')) && existingSessionId) {
-            sessionMap.delete(key);
-          }
-          finishReject(new Error(formatDshError(errObj.code, errObj.message)));
+          const rawMsg = String(errObj.message || '');
+          finishReject(new Error(formatDshError(errObj.code, rawMsg)), `${errObj.code || ''} ${rawMsg}`);
           return;
         }
         const finalText = fullText || (typeof ev.text === 'string' ? ev.text : '');
-        finishResolve({ text: finalText, usage: lastUsage });
+        finishResolve({ text: finalText, usage: lastUsage, sessionId: capturedSessionId });
       }
     };
 
@@ -295,11 +353,10 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
 
     proc.on('error', (err) => {
       if (aborted) return;
-      finishReject(new Error(`DeepSeek Harness 进程错误：${err.message}`));
+      finishReject(new Error(`DeepSeek Harness 进程错误：${err.message}`), err.message);
     });
 
     proc.on('exit', (code) => {
-      // Flush trailing line if stdout ended without newline
       if (buf.trim().startsWith('{')) {
         try {
           handleEvent(JSON.parse(buf.trim()));
@@ -308,7 +365,7 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
       }
       if (settled || aborted) return;
       if (code === 0 && fullText) {
-        finishResolve({ text: fullText, usage: lastUsage });
+        finishResolve({ text: fullText, usage: lastUsage, sessionId: capturedSessionId });
         return;
       }
       const errSnippet = stderrBuf.trim().replace(/\s+/g, ' ').slice(-240);
@@ -318,24 +375,128 @@ function runDshTurn({ convId, agent, cwd, allowedRoot, dataDir, promptText, onCh
             String(code || 'exit'),
             errSnippet || `DeepSeek Harness 本地进程已退出 (code ${code})`
           )
-        )
+        ),
+        errSnippet
       );
     });
 
     try {
-      proc.stdin.write(String(promptText || ''), 'utf8');
+      proc.stdin.write(String(actualPrompt || ''), 'utf8');
       proc.stdin.end();
     } catch (err) {
       killProc(proc);
-      finishReject(new Error(`向 DeepSeek Harness 写入消息失败：${err.message}`));
+      finishReject(new Error(`向 DeepSeek Harness 写入消息失败：${err.message}`), err.message);
     }
   });
+}
+
+async function runDshTurn({
+  convId,
+  agent,
+  cwd,
+  allowedRoot,
+  dataDir,
+  sessionStore,
+  promptText,
+  promptBuilder,
+  onChunk,
+  onTool,
+  signal,
+}) {
+  const dshCmd = agent && agent.command;
+  if (!dshCmd || !fs.existsSync(dshCmd)) {
+    throw new Error('未找到本机 DeepSeek Harness 命令行 (dsh.cmd)，请确认已安装 DeepSeek Harness。');
+  }
+
+  const workDir = cwd && fs.existsSync(cwd) ? cwd : allowedRoot || process.cwd();
+  if (!fs.existsSync(workDir)) {
+    try {
+      fs.mkdirSync(workDir, { recursive: true });
+    } catch (_e) {}
+  }
+
+  const model = (agent && agent.defaultModel) || 'deepseek-flash';
+  const effort = (agent && agent.defaultEffort) || 'max';
+  const patchPath = ensurePatchFile(dataDir, model, effort);
+
+  const key = `${convId}::${agent.id}`;
+  const saved = sessionStore && typeof sessionStore.get === 'function' ? sessionStore.get(convId, agent.id) : null;
+  let existingSessionId = '';
+  if (saved) {
+    if (saved.sessionId && isSameDir(saved.cwd, workDir)) {
+      existingSessionId = saved.sessionId;
+    }
+  } else {
+    existingSessionId = sessionMap.get(key) || '';
+  }
+
+  const actualPrompt =
+    typeof promptBuilder === 'function' ? promptBuilder(Boolean(existingSessionId)) : String(promptText || '');
+
+  try {
+    const res = await _execDshOnce({
+      dshCmd,
+      workDir,
+      allowedRoot,
+      agent,
+      patchPath,
+      key,
+      convId,
+      sessionStore,
+      existingSessionId,
+      actualPrompt,
+      onChunk,
+      onTool,
+      signal,
+    });
+    return {
+      ...res,
+      resumed: Boolean(existingSessionId && !res.aborted),
+    };
+  } catch (err) {
+    const canRetry =
+      Boolean(existingSessionId) &&
+      !err.hadOutput &&
+      !(signal && signal.aborted) &&
+      isMissingSessionError(err.rawError || err.message);
+
+    if (!canRetry) throw err;
+
+    // Self-heal stale/deleted persisted session: clear and retry once cleanly
+    sessionMap.delete(key);
+    if (sessionStore && typeof sessionStore.clearSessionId === 'function') {
+      sessionStore.clearSessionId(convId, agent.id);
+    }
+    const retryPrompt =
+      typeof promptBuilder === 'function' ? promptBuilder(false) : String(promptText || '');
+    const retryRes = await _execDshOnce({
+      dshCmd,
+      workDir,
+      allowedRoot,
+      agent,
+      patchPath,
+      key,
+      convId,
+      sessionStore,
+      existingSessionId: '',
+      actualPrompt: retryPrompt,
+      onChunk,
+      onTool,
+      signal,
+    });
+    return {
+      ...retryRes,
+      resumed: false,
+    };
+  }
 }
 
 module.exports = {
   runDshTurn,
   getDshCapabilities,
+  abortDshConversation,
   resetDshConversation,
+  resetDshAgentSession,
   evictDshAgent,
   DSH_MODELS,
   DSH_EFFORTS,
