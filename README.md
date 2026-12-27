@@ -1,5 +1,7 @@
 # AI 工作群 (AI Workgroup Hub)
 
+**中文** | [English](./README_EN.md)
+
 > Local-first multi-AI group chat desktop hub for Windows — bring your local CLI/ACP agents, browser web AIs, local models (Ollama / LM Studio), and OpenAI-compatible APIs into one clean WeChat/Feishu-style workspace.
 
 在一个原生 Windows 桌面窗口里，用**单聊 + 多 AI 群聊**的方式统一调度你电脑上的多个 AI 成员。无需反复切换多个客户端和标签页，支持 `@点名` 接力、并行回答、本机 MCP 群聊频道、模型与思考强度实时切换，以及工作区目录保护。
