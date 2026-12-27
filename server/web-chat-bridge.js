@@ -292,31 +292,40 @@ async function runWebChatTurn({ dataDir, cwd, agentId, browserRegistry, webSite,
       return res?.result?.value;
     };
 
-    const state = await evalJs(`(() => {
-      const url = location.href || '';
-      const pickEditor = () => {
-        const els = [...document.querySelectorAll(${JSON.stringify(preset.editorSel)})];
-        return els.find(e => e.offsetParent !== null && e.getBoundingClientRect().width > 40) || null;
-      };
-      ${extractNodesJs}
-      const last = nodes.length ? nodes[nodes.length - 1] : null;
-      return {
-        url,
-        hasEditor: Boolean(pickEditor()),
-        respCount: nodes.length,
-        lastRespText: readText(last),
-      };
-    })()`);
+    // Smart hydration poll (up to 10s) so hidden/minimized Chromium windows don't falsely report logged out
+    let state = null;
+    const pollStart = Date.now();
+    const maxWaitMs = 10000;
+    while (Date.now() - pollStart < maxWaitMs) {
+      state = await evalJs(`(() => {
+        const url = location.href || '';
+        const pickEditor = () => {
+          const els = [...document.querySelectorAll(${JSON.stringify(preset.editorSel)})];
+          return els.find(e => e.offsetParent !== null && e.getBoundingClientRect().width > 40) || null;
+        };
+        ${extractNodesJs}
+        const last = nodes.length ? nodes[nodes.length - 1] : null;
+        return {
+          url,
+          hasEditor: Boolean(pickEditor()),
+          respCount: nodes.length,
+          lastRespText: readText(last),
+        };
+      })()`);
 
-    if (!state || state.__evalError) {
-      throw new Error(`检查 ${preset.name} 网页状态失败：${(state && state.__evalError) || '未知错误'}`);
+      if (state && state.__evalError) {
+        throw new Error(`检查 ${preset.name} 网页状态失败：${state.__evalError}`);
+      }
+      if (state && (state.hasEditor || preset.loginPattern.test(state.url || ''))) {
+        break;
+      }
+      await sleep(500);
     }
 
-    if (preset.loginPattern.test(state.url || '') || !state.hasEditor) {
-      // Synchronously pop the hidden browser window into the visible desktop so the user can log in or solve verification!
+    if (!state || preset.loginPattern.test(state.url || '') || !state.hasEditor) {
       await reg.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
       return {
-        text: `检测到你的 ${browserName} 尚未登录 ${preset.name}，已自动弹出浏览器窗口（${preset.url}）。请先登录一次账号，看到输入框后再发消息即可正常对话（登录完成后可继续后台隐藏运行）。`,
+        text: `检测到你的 ${browserName} 尚未登录 ${preset.name}（或页面加载较慢），已自动弹出浏览器窗口（${preset.url}）。确认登录并看到输入框后再发消息即可正常对话。`,
       };
     }
 

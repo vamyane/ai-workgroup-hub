@@ -134,13 +134,14 @@ function parseCapabilities(sessionRes) {
 }
 
 class AcpSessionWorker {
-  constructor(agent, cwd, allowedRoot, { convId = '', isGroup = false, mcpBridge = null } = {}) {
+  constructor(agent, cwd, allowedRoot, { convId = '', isGroup = false, mcpBridge = null, getGuardMode = null } = {}) {
     this.agent = agent;
     this.cwd = cwd;
     this.allowedRoot = allowedRoot || cwd;
     this.convId = convId;
     this.isGroup = Boolean(isGroup);
     this.mcpBridge = mcpBridge;
+    this.getGuardMode = getGuardMode || (() => 'guide');
     this.proc = null;
     this.sessionId = null;
     this.nextId = 1;
@@ -410,9 +411,10 @@ class AcpSessionWorker {
         continue;
       }
 
-      // 1. Permission request with Workspace Boundary Guard
+      // 1. Permission request with Workspace Boundary Guard (guide vs strict)
       if (msg.id !== undefined && msg.method === 'session/request_permission') {
-        const check = checkPermissionPayload(msg.params, this.allowedRoot);
+        const guardMode = typeof this.getGuardMode === 'function' ? this.getGuardMode() : 'guide';
+        const check = checkPermissionPayload(msg.params, this.allowedRoot, guardMode);
         const options = (msg.params && msg.params.options) || [];
         let reply;
         if (!check.allowed) {
@@ -538,11 +540,12 @@ function stripAnsi(str) {
 }
 
 class RunnerPool {
-  constructor(agentsMap, dataDir, { browserRegistry, onActivity } = {}) {
+  constructor(agentsMap, dataDir, { browserRegistry, onActivity, getGuardMode } = {}) {
     this.agentsMap = agentsMap;
     this.dataDir = dataDir || process.env.AI_HUB_DATA_DIR || require('path').join(__dirname, '..', 'data');
     this.browserRegistry = browserRegistry || null;
     this.onActivity = onActivity || null;
+    this.getGuardMode = getGuardMode || (() => 'guide');
     this.workers = new Map();
     this.activeClis = new Map();
     this.activeAborts = new Map();
@@ -836,6 +839,7 @@ class RunnerPool {
         convId,
         isGroup,
         mcpBridge: this.mcpBridge,
+        getGuardMode: this.getGuardMode,
       });
       this.workers.set(key, worker);
     } else {

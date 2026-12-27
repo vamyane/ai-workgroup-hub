@@ -236,7 +236,7 @@ class GroupRouter {
       if (persona) parts.push(`【你的角色分工】\n${persona}`);
       parts.push(`【当前称呼】你的名字是「${agent.name}」。`);
       parts.push(
-        `【工作区边界铁律】你的专属产出目录是「${conv.workspaceDir}」，允许共享读取的根目录是「${allowedRoot}」。生成代码、文档、下载素材或临时文件时必须放在专属产出目录内，严禁写入桌面、C盘其他目录或无关路径。`
+        `默认产出目录：${conv.workspaceDir}（生成的文档、代码、素材请优先保存在此目录；需要参考电脑上已有项目时可自由读取）。`
       );
       finalPrompt = `${parts.join('\n\n')}\n\n${finalPrompt}${localAttNote}`;
       this.primedSessions.add(primeKey);
@@ -401,7 +401,7 @@ class GroupRouter {
       headerLines.push(`分工：${persona.trim()}`);
     }
     if (!isWebAgent) {
-      headerLines.push(`工作目录：${conv.workspaceDir}（共享根：${allowedRoot}）`);
+      headerLines.push(`默认产出目录：${conv.workspaceDir}（生成的文档、代码、素材请优先保存在此目录；可自由读取电脑上已有项目作为参考）。`);
       if (hasMcp) {
         headerLines.push('已接入 workgroup-chat MCP，可直接调用工具读写群消息；也可直接回复，需要别人接力时 @对方名字。');
       }
@@ -462,7 +462,7 @@ class GroupRouter {
           if (blockedPath && !blockedPaths.includes(blockedPath)) blockedPaths.push(blockedPath);
           const warnMsg = this.store.appendMessage(conv.id, {
             role: 'system',
-            text: `🛡️ 目录守卫已拦截【${agent.name}】尝试修改工作区之外的路径：${blockedPath}`,
+            text: `🛡️ 目录守卫已拦截【${agent.name}】的高危越界操作：${blockedPath}（可在「设置 → 外观与通用」调整守卫模式）`,
             status: 'done',
           });
           this.broadcast('message_added', { convId: conv.id, message: warnMsg });

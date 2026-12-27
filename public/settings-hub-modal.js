@@ -52,6 +52,7 @@
   function renderGeneralTab(container, opts) {
     const theme = (opts.getTheme && opts.getTheme()) || 'light';
     const rootDir = (opts.getUnifiedRoot && opts.getUnifiedRoot()) || '';
+    const guardMode = (opts.getGuardMode && opts.getGuardMode()) === 'strict' ? 'strict' : 'guide';
     const hasPicker = Boolean(window.desktopBridge && window.desktopBridge.pickDirectory);
 
     container.innerHTML = `
@@ -78,11 +79,21 @@
 
         <div class="settings-card">
           <div class="settings-card-title">默认工作目录</div>
-          <p class="form-hint" style="margin-bottom:8px">本机 AI 会在这里读写项目文件，每个成员自动分配独立子文件夹。网页版 AI 不受影响。</p>
+          <p class="form-hint" style="margin-bottom:8px">本机 AI 会优先在这里保存生成的文件，每个成员自动分配独立子文件夹。网页版 AI 不受影响。</p>
           <div style="display:flex;gap:8px;align-items:center">
             <input id="inpHubUnifiedRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(rootDir)}" placeholder="例如：D:\\AI" />
             <button type="button" id="btnHubPickRoot" class="ghost-btn ${hasPicker ? '' : 'hidden'}">浏览...</button>
             <button type="button" id="btnHubSaveRoot" class="primary-btn">应用目录</button>
+          </div>
+          <div class="onboard-radio-row" style="margin-top:12px">
+            <label class="onboard-radio">
+              <input type="radio" name="hubGuardMode" value="guide" ${guardMode === 'guide' ? 'checked' : ''} />
+              <span><strong>引导产出（推荐）</strong>：允许自由读取与工作，优先产出到工作目录，仅防工作区外误删</span>
+            </label>
+            <label class="onboard-radio">
+              <input type="radio" name="hubGuardMode" value="strict" ${guardMode === 'strict' ? 'checked' : ''} />
+              <span><strong>严格限制写入</strong>：允许任意只读，拦截工作区外的文件写入与修改</span>
+            </label>
           </div>
         </div>
 
@@ -116,6 +127,14 @@
         if (picked) container.querySelector('#inpHubUnifiedRoot').value = picked;
       });
     }
+
+    container.querySelectorAll('input[name="hubGuardMode"]').forEach((radio) => {
+      radio.addEventListener('change', async () => {
+        if (!radio.checked) return;
+        await apiJson('/api/workspace/guard-mode', 'POST', { mode: radio.value });
+        if (opts.onChanged) await opts.onChanged();
+      });
+    });
 
     container.querySelector('#btnHubSaveRoot').addEventListener('click', async (e) => {
       const val = container.querySelector('#inpHubUnifiedRoot').value.trim();

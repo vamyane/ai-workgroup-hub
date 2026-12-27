@@ -84,6 +84,7 @@ function buildInitialState(agents) {
     version: 4,
     theme: 'light',
     unifiedRootDir: ws,
+    workspaceGuardMode: 'guide',
     personas: {},
     recommendedRolesEnabled: false,
     personaDefaultCleared: true,
@@ -180,11 +181,18 @@ class HubStore {
     return {
       theme: this.state.theme || 'light',
       unifiedRootDir: this.state.unifiedRootDir || DEFAULT_WORKSPACE,
+      workspaceGuardMode: this.state.workspaceGuardMode === 'strict' ? 'strict' : 'guide',
       personas: this.state.personas || {},
       recommendedRolesEnabled: Boolean(this.state.recommendedRolesEnabled),
       conversations: this.state.conversations,
       defaultWorkspace: this.state.unifiedRootDir || DEFAULT_WORKSPACE,
     };
+  }
+
+  setWorkspaceGuardMode(mode) {
+    this.state.workspaceGuardMode = mode === 'strict' ? 'strict' : 'guide';
+    this.save();
+    return this.state.workspaceGuardMode;
   }
 
   setUnifiedRoot(rootDir, enabledAgents) {

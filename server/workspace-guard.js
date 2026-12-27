@@ -53,7 +53,19 @@ function buildIsolatedEnv(baseEnv, rootDir) {
 }
 
 const WIN_PATH_RE = /[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n'"]+(?:\\|$))+/g;
-const WRITE_HINT_RE = /\b(write|edit|delete|remove|unlink|mkdir|rmdir|move|rename|copy|create|save|patch|replace|shell|bash|powershell|cmd)\b|写|删|改|移动|创建|覆盖/i;
+const WRITE_HINT_RE = /\b(write|edit|delete|remove|unlink|mkdir|rmdir|move|rename|copy|create|save|patch|replace)\b|写入|删除|修改|移动|覆盖/i;
+const DESTRUCTIVE_CMD_RE = /\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|remove-item|del\s+\/[sq]|erase\s+\/[sq]|rmdir\s+\/s|rd\s+\/s|format\s+[a-z]:|reg\s+delete|unlink\b)/i;
+const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s)|(?:^|\s)>{1,2}\s*["']?[A-Za-z]:\\/i;
+const READ_ONLY_KIND_RE = /^(read|search|list|find|fetch|think|grep|glob|view)$/i;
+const READ_ONLY_TITLE_RE = /\b(read|view|list|search|find|grep|glob|stat|inspect|show|get|fetch|cat|dir)\b|读取|查看|搜索|查找|浏览|列出/i;
+
+function classifyShellCommand(text) {
+  const s = String(text || '');
+  if (!s.trim()) return 'readonly';
+  if (DESTRUCTIVE_CMD_RE.test(s)) return 'destructive';
+  if (WRITE_CMD_RE.test(s)) return 'write';
+  return 'readonly';
+}
 
 function extractCandidatePaths(obj, out = []) {
   if (!obj) return out;
@@ -84,25 +96,39 @@ function extractCandidatePaths(obj, out = []) {
   return out;
 }
 
-const READ_ONLY_KIND_RE = /^(read|search|list|find|fetch|think|grep|glob|view)$/i;
-const READ_ONLY_TITLE_RE = /\b(read|view|list|search|find|grep|glob|stat|inspect|show|get|fetch|cat|dir)\b|读取|查看|搜索|查找|浏览|列出/i;
-
 /**
- * 在 ACP session/request_permission 阶段拦截指向允许根目录之外的写/删/命令修改路径。
- * 只读查询操作（read/search/list/find 等）始终放行，避免误拦导致 AI 静默中断。
+ * 在 ACP session/request_permission 阶段按用户所选守卫模式做边界保护。
+ * - 'guide'（默认推荐）：引导产出到工作目录，允许自由读取与执行正常命令，仅拦截工作区外的破坏性删除命令。
+ * - 'strict'：允许任意只读文件与只读命令，拦截工作区外的文件写入、修改与删除。
  */
-function checkPermissionPayload(params, allowedRoot) {
+function checkPermissionPayload(params, allowedRoot, guardMode = 'guide') {
   if (!params || !allowedRoot) return { allowed: true };
+  const mode = guardMode === 'strict' ? 'strict' : 'guide';
   const toolCall = params.toolCall || {};
   const kind = String(toolCall.kind || '').trim();
   const title = String(toolCall.title || '').trim();
   const label = `${kind} ${title}`;
+  const rawInput = toolCall.rawInput;
+  const cmdText =
+    rawInput && typeof rawInput === 'object'
+      ? [rawInput.command, rawInput.CommandLine, rawInput.cmd, rawInput.script, title].filter(Boolean).join(' ')
+      : title;
 
-  // Explicitly allow pure read-only operations
+  // Explicitly allow pure read-only operations in ALL modes
   if (READ_ONLY_KIND_RE.test(kind)) return { allowed: true };
-  const isWriteLike = WRITE_HINT_RE.test(label);
-  if (!isWriteLike && READ_ONLY_TITLE_RE.test(title)) return { allowed: true };
-  if (!isWriteLike) return { allowed: true };
+
+  const cmdClass = classifyShellCommand(cmdText);
+  const isDeleteTool = /\b(delete|remove|unlink|rmdir)\b|删除/i.test(label);
+  const isWriteTool = WRITE_HINT_RE.test(label);
+
+  // In 'guide' mode: let AIs work freely! Only act as safety net against destructive deletes outside workspace.
+  if (mode === 'guide') {
+    if (cmdClass !== 'destructive' && !isDeleteTool) return { allowed: true };
+  } else {
+    // In 'strict' mode: allow readonly tools & readonly commands; check write/delete ops
+    if (cmdClass === 'readonly' && !isWriteTool && !isDeleteTool) return { allowed: true };
+    if (!isWriteTool && !isDeleteTool && cmdClass === 'readonly' && READ_ONLY_TITLE_RE.test(title)) return { allowed: true };
+  }
 
   const candidates = extractCandidatePaths([toolCall.locations, toolCall.rawInput, toolCall.title]);
   // Allow system binaries and user-home read-only caches if not in explicit locations
@@ -189,6 +215,7 @@ module.exports = {
   isInsideRoot,
   resolveRootBoundary,
   buildIsolatedEnv,
+  classifyShellCommand,
   checkPermissionPayload,
   snapshotDirMtimes,
   diffSnapshots,

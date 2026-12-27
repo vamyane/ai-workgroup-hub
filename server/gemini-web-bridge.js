@@ -641,30 +641,59 @@ async function runGeminiWebTurn({ dataDir, cwd, browserRegistry, webMode, model,
       return res?.result?.value;
     };
 
-    const state = await evalJs(`(() => {
-      const url = location.href || '';
-      const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
-      const hasSignInLink = [...document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"], button')].some(el => {
-        if (!el.offsetParent) return false;
-        const txt = (el.innerText || '').trim();
-        return /^(登录|Sign in)$/i.test(txt);
-      });
-      const hasAccountAvatar = Boolean(document.querySelector('a[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google Account"], button[aria-label*="Google 账号"], img[alt*="Profile"]'));
-      const needsLogin = /accounts\.google\.com/i.test(url) || (hasSignInLink && !hasAccountAvatar);
-      const count = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content').length;
-      const uqCount = document.querySelectorAll('user-query').length;
-      return { url, hasEditor: Boolean(editor), needsLogin, respCount: count, uqCount };
-    })()`);
+    // Smart hydration poll (up to 12s): hidden/minimized Chromium windows throttle timers while loading Angular/SPA
+    let state = null;
+    let consecutiveLoginHits = 0;
+    const pollStart = Date.now();
+    const maxWaitMs = 12000;
+    while (Date.now() - pollStart < maxWaitMs) {
+      state = await evalJs(`(() => {
+        const url = location.href || '';
+        const readyState = document.readyState || '';
+        const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+        const hasSignInLink = [...document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"], button')].some(el => {
+          if (!el.offsetParent) return false;
+          const txt = (el.innerText || '').trim();
+          return /^(登录|Sign in)$/i.test(txt);
+        });
+        const hasAccountAvatar = Boolean(document.querySelector('a[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google Account"], button[aria-label*="Google 账号"], img[alt*="Profile"]'));
+        const onLoginPage = /accounts\.google\.com/i.test(url);
+        const needsLogin = onLoginPage || (readyState === 'complete' && hasSignInLink && !hasAccountAvatar);
+        const count = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content').length;
+        const uqCount = document.querySelectorAll('user-query').length;
+        return { url, readyState, onLoginPage, hasEditor: Boolean(editor), hasAccountAvatar, needsLogin, respCount: count, uqCount };
+      })()`);
 
-    if (state && state.__evalError) {
-      throw new Error(`检查 Gemini 页面状态失败：${state.__evalError}`);
+      if (state && state.__evalError) {
+        throw new Error(`检查 Gemini 页面状态失败：${state.__evalError}`);
+      }
+      if (state && state.hasEditor && !state.needsLogin) {
+        break;
+      }
+      if (state && state.onLoginPage) {
+        consecutiveLoginHits = 99;
+        break;
+      }
+      if (state && state.needsLogin) {
+        consecutiveLoginHits += 1;
+        if (consecutiveLoginHits >= 4) break; // ~2s steady confirmation before disturbing user
+      } else {
+        consecutiveLoginHits = 0;
+      }
+      await sleep(500);
     }
 
-    if (!state || state.needsLogin || !state.hasEditor) {
-      // Synchronously pop the hidden browser window into the visible desktop so the user can actually log in!
+    if (!state || state.needsLogin || consecutiveLoginHits >= 4) {
       await reg.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
       return {
         text: `检测到你的 ${browserName} 尚未登录 Gemini，已自动弹出登录窗口。请先在该窗口登录一次 Google 账号，看到输入框后再发消息即可正常对话（登录完成后可继续后台隐藏运行）。`,
+      };
+    }
+
+    if (!state.hasEditor) {
+      await reg.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
+      return {
+        text: `${browserName} 里的 Gemini 页面加载较慢或需要人机验证，已自动弹出窗口，请确认看到输入框后再重试。`,
       };
     }
 

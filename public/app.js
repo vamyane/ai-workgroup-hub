@@ -29,6 +29,7 @@
     personas: {},
     conversations: [],
     unifiedRootDir: '',
+    workspaceGuardMode: 'guide',
     defaultWorkspace: '',
     activeConvId: null,
     running: {},
@@ -551,6 +552,7 @@
         getAgents: () => state.agents,
         getTheme: () => state.theme,
         getUnifiedRoot: () => state.unifiedRootDir,
+        getGuardMode: () => state.workspaceGuardMode || 'guide',
         getDefaultWorkspace: () => (activeConv() && activeConv().workspaceDir) || state.defaultWorkspace,
         onSetTheme: async (next) => {
           applyTheme(next);
@@ -860,6 +862,7 @@
     state.personas = boot.personas || {};
     state.conversations = boot.conversations || [];
     state.unifiedRootDir = boot.unifiedRootDir || '';
+    state.workspaceGuardMode = boot.workspaceGuardMode === 'strict' ? 'strict' : 'guide';
     state.defaultWorkspace = boot.defaultWorkspace || '';
     state.running = boot.running || {};
     state.activeAgents = (boot.status && boot.status.activeAgents) || {};
@@ -884,6 +887,7 @@
       state.personas = payload.personas || state.personas;
       state.conversations = payload.conversations || state.conversations;
       if (payload.unifiedRootDir !== undefined) state.unifiedRootDir = payload.unifiedRootDir;
+      if (payload.workspaceGuardMode !== undefined) state.workspaceGuardMode = payload.workspaceGuardMode;
       if (!state.conversations.some((c) => c.id === state.activeConvId)) {
         state.activeConvId = state.conversations[0]?.id || null;
       }

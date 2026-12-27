@@ -92,6 +92,7 @@ function createHubServer() {
   const pool = new RunnerPool(new Map(enabledAgents.map((a) => [a.id, a])), dataDir, {
     browserRegistry,
     onActivity: (status) => broadcast('agent_activity', status),
+    getGuardMode: () => (store.state.workspaceGuardMode === 'strict' ? 'strict' : 'guide'),
   });
 
   const router = new GroupRouter({
@@ -453,6 +454,16 @@ function createHubServer() {
           ...snap,
         });
         return sendJson(res, 200, { ok: true, ...snap });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/workspace/guard-mode') {
+        const body = await readJsonBody(req);
+        const mode = store.setWorkspaceGuardMode(body.mode);
+        broadcast('agents_changed', {
+          agents: agentsManager.getPublicEnabledAgents(),
+          ...store.getPublicSnapshot(),
+        });
+        return sendJson(res, 200, { ok: true, workspaceGuardMode: mode });
       }
 
       if (req.method === 'POST' && pathname === '/api/theme') {
