@@ -112,10 +112,28 @@ class HubStore {
             parsed.recommendedRolesEnabled = false;
             parsed.personaDefaultCleared = true;
           }
+          // Normalize stale 'streaming' messages left behind by an unclean exit
+          let normalized = false;
+          for (const c of parsed.conversations) {
+            if (!Array.isArray(c.messages)) continue;
+            for (const m of c.messages) {
+              if (m && m.status === 'streaming') {
+                m.status = 'stopped';
+                if (!m.text) m.text = '[上次运行未正常结束，已自动标记为停止]';
+                normalized = true;
+              }
+            }
+          }
           this.syncWithAgents(agents, parsed);
+          if (normalized) this.save(parsed);
           return parsed;
         }
-      } catch (_e) {}
+      } catch (err) {
+        console.error('[store] hub-state.json 损坏，已备份:', err && err.message ? err.message : err);
+        try {
+          fs.copyFileSync(STATE_FILE, `${STATE_FILE}.corrupt-${Date.now()}`);
+        } catch (_e) {}
+      }
     }
     const initial = buildInitialState(agents);
     this.save(initial);
@@ -150,20 +168,21 @@ class HubStore {
         });
       } else {
         dm.name = agent.name;
+        dm.hidden = false;
       }
     }
 
-    targetState.conversations = targetState.conversations.filter(
-      (c) => c.type !== 'dm' || enabledIds.has(c.agentId)
-    );
+    // Preserve disabled agents' DM history & custom group membership instead of deleting them
     for (const c of targetState.conversations) {
-      if (c.type === 'group' && Array.isArray(c.members)) {
+      if (c.type === 'dm') {
+        c.hidden = !enabledIds.has(c.agentId);
+      } else if (c.type === 'group' && Array.isArray(c.members)) {
         if (c.id === 'group-all') {
           for (const id of enabledIds) {
             if (!c.members.includes(id)) c.members.push(id);
           }
+          c.members = c.members.filter((id) => enabledIds.has(id));
         }
-        c.members = c.members.filter((id) => enabledIds.has(id));
         if (c.leaderId && !enabledIds.has(c.leaderId)) c.leaderId = '';
       }
     }
@@ -184,7 +203,7 @@ class HubStore {
       workspaceGuardMode: this.state.workspaceGuardMode === 'strict' ? 'strict' : 'guide',
       personas: this.state.personas || {},
       recommendedRolesEnabled: Boolean(this.state.recommendedRolesEnabled),
-      conversations: this.state.conversations,
+      conversations: (this.state.conversations || []).filter((c) => !(c.type === 'dm' && c.hidden)),
       defaultWorkspace: this.state.unifiedRootDir || DEFAULT_WORKSPACE,
     };
   }
@@ -305,6 +324,7 @@ class HubStore {
   }
 
   deleteGroup(convId) {
+    if (convId === 'group-all') return false;
     const idx = this.state.conversations.findIndex((c) => c.id === convId && c.type === 'group');
     if (idx === -1) return false;
     this.state.conversations.splice(idx, 1);
@@ -415,6 +435,7 @@ class HubStore {
       touchedFiles: Array.isArray(msg.touchedFiles) ? msg.touchedFiles : [],
       savedImages: Array.isArray(msg.savedImages) ? msg.savedImages : [],
       attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+      viaMcp: Boolean(msg.viaMcp),
       createdAt: msg.createdAt || Date.now(),
     };
     conv.messages.push(full);

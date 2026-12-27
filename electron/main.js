@@ -6,6 +6,7 @@ const path = require('path');
 const { app, BrowserWindow, ipcMain, dialog, shell, Tray, Menu, nativeTheme, nativeImage, safeStorage } = require('electron');
 
 // Store user data in portable data/ folder or Electron userData
+process.env.AI_HUB_DESKTOP_MODE = '1';
 if (!process.env.AI_HUB_DATA_DIR) {
   const portableData = path.join(path.dirname(process.execPath), 'data');
   if (app.isPackaged) {
@@ -84,6 +85,32 @@ async function createMainWindow(serverUrl, initialTheme) {
 
   mainWindow.setMenuBarVisibility(false);
 
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:') {
+        shell.openExternal(url).catch(() => {});
+      }
+    } catch (_e) {}
+    return { action: 'deny' };
+  });
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!hubInstance || !hubInstance.url) {
+      event.preventDefault();
+      return;
+    }
+    try {
+      const targetOrigin = new URL(url).origin;
+      const hubOrigin = new URL(hubInstance.url).origin;
+      if (targetOrigin !== hubOrigin) {
+        event.preventDefault();
+      }
+    } catch (_e) {
+      event.preventDefault();
+    }
+  });
+
   mainWindow.once('ready-to-show', () => {
     if (!qaOutDir) {
       mainWindow.show();
@@ -143,8 +170,24 @@ function setupTray() {
   } catch (_e) {}
 }
 
+function isTrustedSender(event) {
+  if (!event || !hubInstance || !hubInstance.url) return false;
+  const senderUrl = (event.senderFrame && event.senderFrame.url) || '';
+  if (!senderUrl) return false;
+  try {
+    return new URL(senderUrl).origin === new URL(hubInstance.url).origin;
+  } catch (_e) {
+    return false;
+  }
+}
+
 function registerIpc() {
-  ipcMain.handle('hub:set-theme', (_event, theme) => {
+  ipcMain.on('hub:get-ui-token', (event) => {
+    event.returnValue = isTrustedSender(event) ? String(hubInstance.uiToken || '') : '';
+  });
+
+  ipcMain.handle('hub:set-theme', (event, theme) => {
+    if (!isTrustedSender(event)) return false;
     const t = theme === 'dark' ? 'dark' : 'light';
     nativeTheme.themeSource = t;
     if (mainWindow) {
@@ -160,8 +203,8 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.handle('hub:pick-dir', async (_event, defaultPath) => {
-    if (!mainWindow) return null;
+  ipcMain.handle('hub:pick-dir', async (event, defaultPath) => {
+    if (!isTrustedSender(event) || !mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择 AI 干活的本地项目文件夹',
       defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : undefined,
@@ -171,8 +214,8 @@ function registerIpc() {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('hub:pick-exe', async () => {
-    if (!mainWindow) return null;
+  ipcMain.handle('hub:pick-exe', async (event) => {
+    if (!isTrustedSender(event) || !mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择本地 AI 命令行程序或脚本',
       properties: ['openFile'],
@@ -185,8 +228,8 @@ function registerIpc() {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('hub:pick-icon', async () => {
-    if (!mainWindow) return null;
+  ipcMain.handle('hub:pick-icon', async (event) => {
+    if (!isTrustedSender(event) || !mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择 AI 头像图片',
       properties: ['openFile'],
@@ -196,8 +239,8 @@ function registerIpc() {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('hub:pick-app-icon', async () => {
-    if (!mainWindow) return null;
+  ipcMain.handle('hub:pick-app-icon', async (event) => {
+    if (!isTrustedSender(event) || !mainWindow) return null;
     const res = await dialog.showOpenDialog(mainWindow, {
       title: '选择本地 AI 软件或快捷方式以读取其原版图标',
       properties: ['openFile'],
@@ -210,8 +253,14 @@ function registerIpc() {
     return res.filePaths[0];
   });
 
-  ipcMain.handle('hub:open-folder', async (_event, dirPath) => {
-    if (dirPath && fs.existsSync(dirPath)) {
+  ipcMain.handle('hub:open-folder', async (event, dirPath) => {
+    if (!isTrustedSender(event)) return false;
+    if (dirPath && typeof dirPath === 'string' && fs.existsSync(dirPath)) {
+      try {
+        if (!fs.statSync(dirPath).isDirectory()) return false;
+      } catch (_e) {
+        return false;
+      }
       await shell.openPath(dirPath);
       return true;
     }
@@ -278,6 +327,12 @@ app.whenReady().then(async () => {
   if (qaOutDir) {
     await runQaCaptureSequence(qaOutDir);
   }
+}).catch((err) => {
+  console.error('[startup error]', err);
+  try {
+    dialog.showErrorBox('AI 工作群启动失败', (err && err.message) || String(err));
+  } catch (_e) {}
+  app.quit();
 });
 
 app.on('before-quit', () => {

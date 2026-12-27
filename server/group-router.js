@@ -703,7 +703,10 @@ class GroupRouter {
     });
     this.broadcast('message_added', { convId: conv.id, message: bubble });
 
-    const beforeSnap = snapshotDirMtimes(allowedRoot);
+    let beforeSnap = new Map();
+    try {
+      beforeSnap = snapshotDirMtimes(allowedRoot);
+    } catch (_e) {}
     const blockedPaths = [];
     let lastBroadcast = 0;
     let deliveredIdsSnap = [];
@@ -751,13 +754,15 @@ class GroupRouter {
           });
         },
         onBlocked: (blockedPath) => {
-          if (blockedPath && !blockedPaths.includes(blockedPath)) blockedPaths.push(blockedPath);
-          const warnMsg = this.store.appendMessage(conv.id, {
-            role: 'system',
-            text: `🛡️ 目录守卫已拦截【${agent.name}】的高危越界操作：${blockedPath}（可在「设置 → 外观与通用」调整守卫模式）`,
-            status: 'done',
-          });
-          this.broadcast('message_added', { convId: conv.id, message: warnMsg });
+          try {
+            if (blockedPath && !blockedPaths.includes(blockedPath)) blockedPaths.push(blockedPath);
+            const warnMsg = this.store.appendMessage(conv.id, {
+              role: 'system',
+              text: `🛡️ 目录守卫已拦截【${agent.name}】的高危越界操作：${blockedPath}（可在「设置 → 外观与通用」调整守卫模式）`,
+              status: 'done',
+            });
+            if (warnMsg) this.broadcast('message_added', { convId: conv.id, message: warnMsg });
+          } catch (_e) {}
         },
       });
 
@@ -770,12 +775,15 @@ class GroupRouter {
           { text: stoppedText, status: 'stopped', toolHint: '' },
           true
         );
-        this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
+        if (updated) this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
         return { replyText: '', mentionSourceText: '' };
       }
 
-      const afterSnap = snapshotDirMtimes(allowedRoot);
-      const diffFiles = diffSnapshots(beforeSnap, afterSnap, 6);
+      let diffFiles = [];
+      try {
+        const afterSnap = snapshotDirMtimes(allowedRoot);
+        diffFiles = diffSnapshots(beforeSnap, afterSnap, 6);
+      } catch (_e) {}
       const savedImages = result && Array.isArray(result.savedImages) ? result.savedImages : [];
       const extraTouched = result && Array.isArray(result.touchedFiles) ? result.touchedFiles : [];
       const touchedFiles = [...new Set([...extraTouched, ...diffFiles])].slice(0, 8);
@@ -826,7 +834,7 @@ class GroupRouter {
         { text: finalText, status: 'done', toolHint: '', touchedFiles, savedImages },
         true
       );
-      this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
+      if (updated) this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
       return { replyText: finalText, mentionSourceText };
     } catch (err) {
       const status = runState.cancelled ? 'stopped' : 'error';
@@ -849,7 +857,7 @@ class GroupRouter {
         { text: errMsg, status, toolHint: '' },
         true
       );
-      this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
+      if (updated) this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
       return { replyText: '', mentionSourceText: '' };
     }
   }

@@ -8,11 +8,12 @@ const { buildIsolatedEnv, checkPermissionPayload } = require('./workspace-guard'
 const { fetchModels, runOpenAiTurn } = require('./openai-runner');
 const { runGeminiWebTurn, probeGeminiWebCapabilities } = require('./gemini-web-bridge');
 const { runWebChatTurn } = require('./web-chat-bridge');
-const { runDshTurn, getDshCapabilities, abortDshConversation, resetDshConversation, resetDshAgentSession, evictDshAgent } = require('./dsh-runner');
+const { runDshTurn, getDshCapabilities, abortDshConversation, abortAllDsh, resetDshConversation, resetDshAgentSession, evictDshAgent } = require('./dsh-runner');
 const { decryptSecret } = require('./secret-vault');
 
 const IDLE_TIMEOUT_MS = 20 * 60 * 1000;
 const PROMPT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
+const TOOL_INACTIVITY_TIMEOUT_MS = 12 * 60 * 1000;
 const PROMPT_MAX_TOTAL_TIMEOUT_MS = 20 * 60 * 1000;
 const FATAL_STDERR_RE = /(AI_APICallError:[^\n"]+|Free usage limit reached[^\n"]*|Authentication required[^\n"]*|quota reached[^\n"]*|no longer supported[^\n"]*|muse:\s*sign-in[^\n"]*)/i;
 const ELECTRON_ENV_KEYS = [
@@ -181,6 +182,9 @@ class AcpSessionWorker {
     this.stderrBuf = '';
     this.turnCount = 0;
     this.resumedFromDisk = false;
+    this._bootGen = 0;
+    this._inToolCall = false;
+    this._cancelTimer = null;
   }
 
   get hasPriorContext() {
@@ -219,32 +223,44 @@ class AcpSessionWorker {
     );
     this.stderrBuf = '';
 
+    const myGen = ++this._bootGen;
     this.proc = spawn(cmd, args, {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: isolatedEnv,
       windowsHide: true,
     });
+    if (this.proc.stdin) {
+      this.proc.stdin.on('error', () => {});
+    }
 
-    this.proc.stdout.on('data', (chunk) => this._onStdout(chunk));
-    this.proc.stderr.on('data', (chunk) => this._onStderr(chunk));
-    this.proc.on('exit', (code) => {
-      const friendly = formatFriendlyAgentError(
-        this.agent,
-        `${this.agent.name} 本地进程已退出 (code ${code})`,
-        this.stderrBuf
-      );
+    const handleProcFailure = (rawMsg) => {
+      if (myGen !== this._bootGen) return;
+      const friendly = formatFriendlyAgentError(this.agent, rawMsg, this.stderrBuf);
       const err = new Error(friendly);
-      for (const [, p] of this.pending) p.reject(err);
+      const pendingList = [...this.pending.values()];
       this.pending.clear();
-      if (this.activeTurn) {
-        const turn = this.activeTurn;
-        this.activeTurn = null;
-        turn.reject(err);
-      }
+      const turn = this.activeTurn;
+      this.activeTurn = null;
       this.proc = null;
       this.sessionId = null;
       this.readyPromise = null;
+      this._inToolCall = false;
+      for (const p of pendingList) p.reject(err);
+      if (turn) turn.reject(err);
+    };
+
+    this.proc.stdout.on('data', (chunk) => {
+      if (myGen === this._bootGen) this._onStdout(chunk);
+    });
+    this.proc.stderr.on('data', (chunk) => {
+      if (myGen === this._bootGen) this._onStderr(chunk);
+    });
+    this.proc.on('error', (err) => {
+      handleProcFailure(`${this.agent.name} 本地进程启动失败：${err.message}`);
+    });
+    this.proc.on('exit', (code) => {
+      handleProcFailure(`${this.agent.name} 本地进程已退出 (code ${code})`);
     });
 
     const initRes = await this._rpc(
@@ -271,9 +287,6 @@ class AcpSessionWorker {
         // Portable fallback: if user's machine doesn't have Node.js installed, reuse bundled Electron binary as Node
         const hasRealNode = Boolean(sysNode && fs.existsSync(sysNode) && /node(\.exe)?$/i.test(path.basename(sysNode)));
         const mcpCommand = hasRealNode ? sysNode : process.execPath;
-      if (this.proc.stdin) {
-        this.proc.stdin.on('error', () => {});
-      }
       const mcpTokenForAgent =
         this.mcpBridge && typeof this.mcpBridge.signToken === 'function'
           ? this.mcpBridge.signToken(this.convId, this.agent.id)
@@ -381,6 +394,7 @@ class AcpSessionWorker {
       this.capabilities = parsed;
     }
 
+    this.savedSessionId = this.sessionId;
     if (typeof this.onSessionReady === 'function') {
       try {
         this.onSessionReady(this.sessionId, this.resumedFromDisk);
@@ -518,7 +532,7 @@ class AcpSessionWorker {
       if (msg.id !== undefined && msg.method === 'session/request_permission') {
         if (this.activeTurn && this.activeTurn.touch) this.activeTurn.touch();
         const guardMode = typeof this.getGuardMode === 'function' ? this.getGuardMode() : 'guide';
-        const check = checkPermissionPayload(msg.params, this.allowedRoot, guardMode);
+        const check = checkPermissionPayload(msg.params, this.allowedRoot, guardMode, this.cwd);
         const options = (msg.params && msg.params.options) || [];
         let reply;
         if (!check.allowed) {
@@ -549,8 +563,14 @@ class AcpSessionWorker {
         if (this.activeTurn.touch) this.activeTurn.touch();
         const u = msg.params.update;
         if (u.sessionUpdate === 'agent_message_chunk' && u.content && typeof u.content.text === 'string') {
+          this._inToolCall = false;
           this.activeTurn.onChunk(u.content.text);
         } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+          if (u.status === 'completed' || u.status === 'failed') {
+            this._inToolCall = false;
+          } else {
+            this._inToolCall = true;
+          }
           if (u.title && this.activeTurn.onTool) {
             this.activeTurn.onTool(String(u.title));
           }
@@ -606,7 +626,7 @@ class AcpSessionWorker {
         if (settled) return;
         settled = true;
         clearTimers();
-        this.activeTurn = null;
+        const errMsg = formatFriendlyAgentError(this.agent, `${this.agent.name} 响应超时 (${reason})`, this.stderrBuf);
         try {
           if (this.proc && this.proc.stdin && this.proc.stdin.writable && this.sessionId) {
             this.proc.stdin.write(
@@ -618,15 +638,23 @@ class AcpSessionWorker {
             );
           }
         } catch (_e) {}
-        this.dispose();
-        reject(new Error(formatFriendlyAgentError(this.agent, `${this.agent.name} 响应超时 (${reason})`, this.stderrBuf)));
+        if (this._cancelTimer) clearTimeout(this._cancelTimer);
+        this._cancelTimer = setTimeout(() => {
+          this._cancelTimer = null;
+          this.dispose(errMsg);
+          reject(new Error(errMsg));
+        }, 3000);
+        if (this._cancelTimer && typeof this._cancelTimer.unref === 'function') {
+          this._cancelTimer.unref();
+        }
       };
 
       const touch = () => {
         if (settled) return;
         this._touchIdle();
         if (inactivityTimer) clearTimeout(inactivityTimer);
-        inactivityTimer = setTimeout(() => onTimeout('长时间无新进展'), idleMs);
+        const effectiveIdle = this._inToolCall ? Math.max(idleMs, TOOL_INACTIVITY_TIMEOUT_MS) : idleMs;
+        inactivityTimer = setTimeout(() => onTimeout('长时间无新进展'), effectiveIdle);
       };
 
       this.activeTurn = {
@@ -680,15 +708,24 @@ class AcpSessionWorker {
     });
   }
 
-  dispose() {
-    if (this.activeTurn && this.activeTurn.clearTimers) {
-      this.activeTurn.clearTimers();
-    }
+  dispose(reason = '任务已停止或连接已关闭') {
+    const turn = this.activeTurn;
     this.activeTurn = null;
+    if (this._cancelTimer) {
+      clearTimeout(this._cancelTimer);
+      this._cancelTimer = null;
+    }
+    if (turn && turn.clearTimers) {
+      turn.clearTimers();
+    }
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+    this._bootGen += 1;
+    const err = new Error(reason);
+    const pendingList = [...this.pending.values()];
+    this.pending.clear();
     if (this.proc) {
       const pid = this.proc.pid;
       try {
@@ -703,6 +740,17 @@ class AcpSessionWorker {
     this.readyPromise = null;
     this.turnCount = 0;
     this.resumedFromDisk = false;
+    this._inToolCall = false;
+    for (const p of pendingList) {
+      try {
+        p.reject(err);
+      } catch (_e) {}
+    }
+    if (turn && typeof turn.reject === 'function') {
+      try {
+        turn.reject(err);
+      } catch (_e) {}
+    }
   }
 }
 
@@ -742,8 +790,10 @@ class RunnerPool {
 
   getStatusSnapshot() {
     const active = {};
-    for (const [id, info] of this.activeAgents.entries()) {
-      active[id] = info;
+    for (const [, info] of this.activeAgents.entries()) {
+      if (info && info.agentId) {
+        active[info.agentId] = { convId: info.convId, since: info.since };
+      }
     }
     const health = {};
     for (const [id, ag] of this.agentsMap.entries()) {
@@ -917,7 +967,8 @@ class RunnerPool {
     const agent = this.agentsMap.get(agentId);
     if (!agent) throw new Error(`未知 AI: ${agentId}`);
 
-    this.activeAgents.set(agentId, { convId, since: Date.now() });
+    const activeKey = `${convId}::${agentId}`;
+    this.activeAgents.set(activeKey, { agentId, convId, since: Date.now() });
     this._emitActivity();
 
     try {
@@ -946,7 +997,7 @@ class RunnerPool {
       }
       throw err;
     } finally {
-      this.activeAgents.delete(agentId);
+      this.activeAgents.delete(activeKey);
       this._emitActivity();
     }
   }
@@ -1155,12 +1206,19 @@ class RunnerPool {
       proc.stderr.on('data', (d) => {
         errText += stripAnsi(d.toString('utf8'));
       });
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(cliTimer);
+        this.activeClis.delete(cliKey);
+        reject(new Error(`${agent.name} 启动失败：${err.message}`));
+      });
       proc.on('exit', (code) => {
         if (settled) return;
         settled = true;
         clearTimeout(cliTimer);
         this.activeClis.delete(cliKey);
-        if (code === 0 || fullText.trim().length > 0) {
+        if (code === 0) {
           resolve({ text: fullText.trim() });
         } else {
           reject(new Error(errText.trim() || `${agent.name} 执行失败 (code ${code})`));
@@ -1381,8 +1439,37 @@ class RunnerPool {
   }
 
   disposeAll() {
-    for (const worker of this.workers.values()) worker.dispose();
+    try {
+      abortAllDsh();
+    } catch (_e) {}
+    for (const worker of this.workers.values()) {
+      try {
+        worker.dispose('服务已关闭');
+      } catch (_e) {}
+    }
     this.workers.clear();
+    for (const [, proc] of this.activeClis.entries()) {
+      try {
+        if (proc.pid && process.platform === 'win32') {
+          spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
+        } else {
+          proc.kill();
+        }
+      } catch (_e) {}
+    }
+    this.activeClis.clear();
+    for (const [, ctrl] of this.activeAborts.entries()) {
+      try {
+        ctrl.abort();
+      } catch (_e) {}
+    }
+    this.activeAborts.clear();
+    this.activeAgents.clear();
+    try {
+      if (this.browserRegistry && typeof this.browserRegistry.dispose === 'function') {
+        this.browserRegistry.dispose();
+      }
+    } catch (_e) {}
   }
 }
 

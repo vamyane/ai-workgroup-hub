@@ -117,104 +117,6 @@ if ($progId) {
   return findFallbackChromium();
 }
 
-function isProcessRunning(processName) {
-  if (!processName || process.platform !== 'win32') return false;
-  try {
-    const out = execFileSync('tasklist.exe', ['/FI', `IMAGENAME eq ${processName}`, '/NH'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 3000,
-      windowsHide: true,
-    });
-    return out.toLowerCase().includes(processName.toLowerCase());
-  } catch (_e) {
-    return false;
-  }
-}
-
-async function findGeminiTab(allowCreate = true) {
-  for (const port of FALLBACK_PORTS) {
-    const list = await getJson(`http://127.0.0.1:${port}/json`, 800);
-    if (!Array.isArray(list)) continue;
-    const gem = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl && /gemini\.google\.com/i.test(t.url || ''));
-    if (gem) return { port, tab: gem };
-    if (port === GEMINI_DEBUG_PORT) {
-      const anyPage = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
-      if (anyPage) return { port, tab: anyPage, needsNav: true };
-    }
-    if (allowCreate) {
-      const created =
-        (await getJson(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(GEMINI_URL)}`, 2000, 'PUT')) ||
-        (await getJson(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(GEMINI_URL)}`, 2000, 'GET'));
-      if (created && created.webSocketDebuggerUrl) {
-        return { port, tab: created, needsNav: false, justOpened: true };
-      }
-    }
-  }
-  return null;
-}
-
-async function ensureGeminiBrowser(dataDir, onTool) {
-  // Tier 1: reuse any already-open CDP browser (prioritizes 9333 & 9222, then 9229)
-  let found = await findGeminiTab(true);
-  if (found) {
-    return { ...found, browserName: '已打开的调试浏览器', tier: 1 };
-  }
-
-  const browser = detectDefaultBrowser();
-  if (!browser) {
-    throw new Error('未找到可用的 Chromium 内核浏览器（豆包浏览器 / Chrome / Edge），无法启动 Gemini 网页桥接。');
-  }
-
-  // Tier 2: if default browser is NOT running, try launching with default profile + CDP port first
-  const running = isProcessRunning(browser.processName);
-  if (!running) {
-    if (onTool) onTool(`正在用默认浏览器（${browser.name}）打开 Gemini 并尝试复用已登录账号...`);
-    spawn(
-      browser.exePath,
-      [`--remote-debugging-port=${GEMINI_DEBUG_PORT}`, GEMINI_URL],
-      { detached: true, stdio: 'ignore', windowsHide: false }
-    ).unref();
-
-    for (let i = 0; i < 8; i++) {
-      await sleep(450);
-      found = await findGeminiTab(true);
-      if (found) {
-        return { ...found, browserName: browser.name, tier: 2 };
-      }
-    }
-  }
-
-  // Tier 3: default browser was already running without CDP OR Chromium blocked default-profile CDP
-  const profileDir = path.join(dataDir, 'gemini-web-profile');
-  if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
-
-  const reason = running
-    ? `检测到 ${browser.name} 已在运行（未开启调试端口）`
-    : `${browser.name} 默认配置禁止直接挂载调试端口`;
-  if (onTool) onTool(`${reason}，正在用 ${browser.name} 独立窗口打开 Gemini...`);
-  spawn(
-    browser.exePath,
-    [
-      `--remote-debugging-port=${GEMINI_DEBUG_PORT}`,
-      `--user-data-dir=${profileDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      `--app=${GEMINI_URL}`,
-    ],
-    { detached: true, stdio: 'ignore', windowsHide: false }
-  ).unref();
-
-  for (let i = 0; i < 22; i++) {
-    await sleep(450);
-    found = await findGeminiTab(true);
-    if (found) {
-      return { ...found, browserName: browser.name, tier: 3, alreadyRunning: running };
-    }
-  }
-  throw new Error(`默认浏览器（${browser.name}）Gemini 桥接端口 (${GEMINI_DEBUG_PORT}) 启动超时，请重试一次。`);
-}
-
 let geminiQueue = Promise.resolve();
 function withGeminiLock(fn) {
   const next = geminiQueue.then(() => fn(), () => fn());
@@ -659,6 +561,9 @@ async function runGeminiWebTurn(opts) {
 }
 
 async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, model, thinkingLevel, attachments, promptText, onChunk, onTool, signal }) {
+  if (signal && signal.aborted) {
+    return { text: '[已手动停止]' };
+  }
   const reg = browserRegistry || new BrowserRegistry(dataDir);
   const { port, tab, needsNav, justOpened, browser } = await reg.ensureTabForUrl(
     'gemini',
@@ -681,7 +586,7 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       await sleep(2500);
     }
 
-    const evalJs = async (expression, userGesture = false, awaitPromise = false) => {
+    const evalJs = async (expression, userGesture = false, awaitPromise = false, idempotent = true) => {
       const exec = async () => {
         const res = await cdp.call('Runtime.evaluate', {
           expression,
@@ -701,8 +606,8 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       try {
         return await exec();
       } catch (err) {
-        if (/CDP 调用超时/i.test(String((err && err.message) || ''))) {
-          // One-shot wake & retry when a backgrounded Chromium tab temporarily stalled
+        if (idempotent && /CDP 调用超时/i.test(String((err && err.message) || ''))) {
+          // One-shot wake & retry ONLY for idempotent/read-only evaluations
           try { await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true }, 8000); } catch (_e) {}
           try { await cdp.call('Page.bringToFront', {}, 8000); } catch (_e) {}
           await sleep(400);
@@ -778,16 +683,16 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
 
     if (!state || state.needsLogin || consecutiveLoginHits >= 4) {
       await reg.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
-      return {
-        text: `检测到你的 ${browserName} 尚未登录 Gemini，已自动弹出登录窗口。请先在该窗口登录一次 Google 账号，看到输入框后再发消息即可正常对话（登录完成后可继续后台隐藏运行）。`,
-      };
+      throw new Error(
+        `检测到你的 ${browserName} 尚未登录 Gemini，已自动弹出登录窗口。请先在该窗口登录一次 Google 账号，看到输入框后再发消息即可正常对话（登录完成后可继续后台隐藏运行）。`
+      );
     }
 
     if (!state.hasEditor) {
       await reg.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
-      return {
-        text: `${browserName} 里的 Gemini 页面加载较慢或需要人机验证，已自动弹出窗口，请确认看到输入框后再重试。`,
-      };
+      throw new Error(
+        `${browserName} 里的 Gemini 页面加载较慢或需要人机验证，已自动弹出窗口，请确认看到输入框后再重试。`
+      );
     }
 
     const prevCount = state.respCount || 0;
@@ -836,7 +741,7 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
         }
       }
       return { ok: true, isTextarea: editor.tagName === 'TEXTAREA' };
-    })()`);
+    })()`, false, false, false);
 
     if (!focused || focused.__evalError || !focused.ok) {
       throw new Error(
@@ -869,7 +774,7 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
           editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(String(promptText))} }));
         }
         return true;
-      })()`);
+      })()`, false, false, false);
       await sleep(180);
       hasText = await evalJs(`(() => {
         const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
@@ -909,7 +814,7 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       const btn = candidates.find(b => b.offsetParent !== null && !b.disabled && b.getAttribute('aria-disabled') !== 'true');
       if (btn) { btn.click(); return true; }
       return false;
-    })()`, true);
+    })()`, true, false, false);
     await sleep(1200);
     submitCheck = await checkSubmitted();
 
@@ -981,6 +886,12 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
 
     while (Date.now() - start < maxTotalMs && Date.now() - lastActivityAt < idleLimitMs) {
       if (signal && signal.aborted) {
+        try {
+          await evalJs(`(() => {
+            const btn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button');
+            if (btn) btn.click();
+          })()`, true, false, false);
+        } catch (_e) {}
         return { text: lastText || '[已手动停止]' };
       }
       await sleep(600);
@@ -1037,9 +948,10 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       }
     }
 
-    return {
-      text: lastText || '等待 Gemini 网页回复超时，请查看独立 Gemini 窗口确认是否遇到人机验证或网络波动。',
-    };
+    if (lastText) {
+      return { text: lastText };
+    }
+    throw new Error('等待 Gemini 网页回复超时，请查看独立 Gemini 窗口确认是否遇到人机验证或网络波动。');
   } finally {
     cdp.close();
   }

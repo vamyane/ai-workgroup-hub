@@ -46,7 +46,7 @@ function expandEnvVars(str) {
 function isInsideRoot(targetPath, rootDir) {
   const t = normPath(targetPath);
   const r = normPath(rootDir);
-  if (!t || !r) return true;
+  if (!t || !r) return false;
   return t === r || t.startsWith(r + path.sep);
 }
 
@@ -84,7 +84,7 @@ function buildIsolatedEnv(baseEnv, rootDir) {
 const WIN_PATH_RE = /(?:\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:[\\/][^\\/:*?"<>|\r\n'"]+)*|[A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n'"]+(?:[\\/]|$))+)/g;
 const WRITE_HINT_RE = /\b(write|edit|delete|remove|unlink|mkdir|rmdir|move|rename|copy|create|save|patch|replace)\b|写入|删除|修改|移动|覆盖/i;
 const DESTRUCTIVE_CMD_RE = /\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|rm\s+-[a-z]*r|remove-item|del\s+(?:\/[a-z]\s+)*|erase\s+(?:\/[a-z]\s+)*|rmdir\s+\/s|rd\s+\/s|format\s+[a-z]:|reg\s+delete|unlink\b)/i;
-const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s|xcopy\b|robocopy\b|reg\s+add|curl\s+.*(?:-o|--output)\b|python\d*\s+-c\b|node\s+-e\b)|(?:^|\s)>{1,2}\s*(?!&|nul\b|\/dev\/null\b)\S+/i;
+const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s|xcopy\b|robocopy\b|certutil\b|reg\s+add|curl\s+.*(?:-o|--output)\b|python\d*\s+-c\b|node\s+-e\b)|(?:^|\s)>{1,2}\s*(?!&|nul\b|\/dev\/null\b)\S+/i;
 const READ_ONLY_KIND_RE = /^(read|search|list|find|fetch|think|grep|glob|view)$/i;
 const READ_ONLY_TITLE_RE = /\b(read|view|list|search|find|grep|glob|stat|inspect|show|get|fetch|cat|dir)\b|读取|查看|搜索|查找|浏览|列出/i;
 
@@ -133,9 +133,10 @@ function extractCandidatePaths(obj, out = []) {
  * - 'guide'（默认推荐）：引导产出到工作目录，允许自由读取与执行正常命令，仅拦截工作区外及根目录本身的破坏性删除。
  * - 'strict'：允许任意只读文件与只读命令，拦截工作区外的文件写入、修改与删除。
  */
-function checkPermissionPayload(params, allowedRoot, guardMode = 'guide') {
+function checkPermissionPayload(params, allowedRoot, guardMode = 'guide', cwd = '') {
   if (!params || !allowedRoot) return { allowed: true };
   const mode = guardMode === 'strict' ? 'strict' : 'guide';
+  const baseCwd = cwd && String(cwd).trim() ? path.resolve(String(cwd)) : path.resolve(String(allowedRoot));
   const toolCall = params.toolCall || {};
   const kind = String(toolCall.kind || '').trim();
   const title = String(toolCall.title || '').trim();
@@ -166,19 +167,38 @@ function checkPermissionPayload(params, allowedRoot, guardMode = 'guide') {
 
   const candidates = extractCandidatePaths([toolCall.locations, toolCall.rawInput, toolCall.title]);
   const explicitPaths = [];
+  const REL_PARENT_RE = /(?:\.\.[\\/])+[^\s"'<>|;,)]*|(?:^|[\s"'=])(\.\.)(?=$|[\s"'/\\;,)])/g;
+  const pushRelResolved = (str) => {
+    const s = String(str || '');
+    let m;
+    while ((m = REL_PARENT_RE.exec(s)) !== null) {
+      const rel = (m[1] || m[0]).trim();
+      if (!rel) continue;
+      const abs = path.resolve(baseCwd, rel);
+      if (!explicitPaths.includes(abs)) explicitPaths.push(abs);
+    }
+    REL_PARENT_RE.lastIndex = 0;
+  };
   if (Array.isArray(toolCall.locations)) {
     for (const loc of toolCall.locations) {
-      if (loc && typeof loc.path === 'string') explicitPaths.push(expandEnvVars(loc.path).replace(/^\\\\\?\\/, ''));
+      if (loc && typeof loc.path === 'string') {
+        const exp = expandEnvVars(loc.path).replace(/^\\\\\?\\/, '');
+        if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(exp)) explicitPaths.push(exp);
+        else if (exp.includes('..')) explicitPaths.push(path.resolve(baseCwd, exp));
+      }
     }
   }
   if (toolCall.rawInput && typeof toolCall.rawInput === 'object') {
     for (const key of ['path', 'file_path', 'filePath', 'target_file', 'destination', 'output']) {
       const val = toolCall.rawInput[key];
-      if (typeof val === 'string' && /^(?:[A-Za-z]:[\\/]|\\\\)/.test(expandEnvVars(val))) {
-        explicitPaths.push(expandEnvVars(val).replace(/^\\\\\?\\/, ''));
+      if (typeof val === 'string') {
+        const exp = expandEnvVars(val).replace(/^\\\\\?\\/, '');
+        if (/^(?:[A-Za-z]:[\\/]|\\\\)/.test(exp)) explicitPaths.push(exp);
+        else if (exp.includes('..')) explicitPaths.push(path.resolve(baseCwd, exp));
       }
     }
   }
+  pushRelResolved(cmdText);
 
   // Union explicit paths + extracted command candidates so decoy locations cannot hide external targets
   const checkList = [...new Set([...explicitPaths, ...candidates])];

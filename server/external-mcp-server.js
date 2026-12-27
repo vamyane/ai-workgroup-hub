@@ -21,7 +21,11 @@ function readToken() {
       const cfgPath = path.join(dataDir, 'external-api.json');
       if (fs.existsSync(cfgPath)) {
         const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        if (parsed && parsed.token) return String(parsed.token).trim();
+        if (parsed && parsed.token) {
+          const raw = String(parsed.token).trim();
+          if (raw.startsWith('b64:')) return Buffer.from(raw.slice(4), 'base64').toString('utf8').trim();
+          if (!raw.startsWith('enc:')) return raw;
+        }
       }
     } catch (_e) {}
   }
@@ -63,7 +67,7 @@ function forwardToHub(msg) {
           'Content-Length': Buffer.byteLength(bodyStr, 'utf8'),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        timeout: 610000,
+        timeout: 1230000,
       },
       (res) => {
         let out = '';

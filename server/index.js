@@ -2,8 +2,10 @@
 
 const http = require('http');
 const fs = require('fs');
+const { spawn } = require('child_process');
 const path = require('path');
 const crypto = require('crypto');
+const os = require('os');
 const { AgentsManager, USER_ICONS_DIR, RECOMMENDED_ROLE_PRESETS } = require('./agents-registry');
 const { EXTRACTED_ICONS_DIR } = require('./icon-extractor');
 const { fetchModels, fetchFaviconForUrl, API_PROVIDER_PRESETS } = require('./openai-runner');
@@ -31,9 +33,42 @@ const MIME_TYPES = {
   '.webp': 'image/webp',
 };
 
+const BASE_SECURITY_HEADERS = {
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+};
+
+const APP_CSP =
+  "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+
+function tightenDataDirAcl(dataDir) {
+  if (process.platform !== 'win32' || process.env.AI_HUB_SKIP_ACL === '1') return;
+  try {
+    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+    const user = os.userInfo().username;
+    const domain = process.env.USERDOMAIN || '';
+    const principal = domain ? `${domain}\\${user}` : user;
+    const p = spawn(
+      'icacls.exe',
+      [
+        dataDir,
+        '/inheritance:r',
+        '/grant:r',
+        `${principal}:(OI)(CI)F`,
+        '*S-1-5-18:(OI)(CI)F',
+        '*S-1-5-32-544:(OI)(CI)F',
+      ],
+      { windowsHide: true, stdio: 'ignore' }
+    );
+    p.on('error', () => {});
+  } catch (_e) {}
+}
+
 function sendJson(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
+    ...BASE_SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
   });
@@ -74,12 +109,14 @@ function createHubServer() {
   const enabledAgents = agentsManager.getEnabledAgents();
   const store = new HubStore(enabledAgents);
   const dataDir = process.env.AI_HUB_DATA_DIR || path.join(__dirname, '..', 'data');
+  tightenDataDirAcl(dataDir);
   const browserRegistry = new BrowserRegistry(dataDir);
   const usageLedger = new UsageLedger(dataDir);
   const sessionStore = new SessionStore(dataDir);
   const modsStore = new WorkflowModsStore(dataDir);
   const sseClients = new Set();
   const mcpToken = crypto.randomBytes(18).toString('hex');
+  const uiToken = crypto.randomBytes(24).toString('hex');
 
   function broadcast(event, data) {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
@@ -149,38 +186,54 @@ function createHubServer() {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
-  function isTrustedUiOrExternal(req, urlObj) {
-    const secFetch = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-    if (secFetch === 'same-origin') return true;
-    const origin = String(req.headers.origin || '');
-    const referer = String(req.headers.referer || '');
-    const hubOrigin = (externalController && externalController.hubUrl) || '';
-    if (hubOrigin && (origin === hubOrigin || referer.startsWith(`${hubOrigin}/`))) return true;
-    if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin) && (!hubOrigin || origin === hubOrigin)) {
-      return true;
-    }
-    return Boolean(externalController.checkAuth(req, urlObj).ok);
+  function verifyUiToken(req, urlObj) {
+    const hdr = String((req && req.headers && req.headers['x-hub-ui-token']) || '').trim();
+    const qs = urlObj && urlObj.pathname === '/api/events' ? String(urlObj.searchParams.get('uiToken') || '').trim() : '';
+    const provided = hdr || qs;
+    if (!provided) return false;
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(uiToken, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
-  function serveSafeFile(res, baseDir, rel) {
+  function serveSafeFile(res, baseDir, rel, opts = {}) {
     const safePath = path.resolve(baseDir, String(rel || ''));
     if (!isPathWithin(safePath, baseDir) || !fs.existsSync(safePath) || fs.statSync(safePath).isDirectory()) {
-      res.writeHead(404);
+      res.writeHead(404, BASE_SECURITY_HEADERS);
       res.end('Not found');
       return;
     }
     const ext = path.extname(safePath).toLowerCase();
-    res.writeHead(200, {
+    const headers = {
+      ...BASE_SECURITY_HEADERS,
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
-    });
+    };
+    if (opts.sandbox) {
+      headers['Content-Security-Policy'] = 'sandbox';
+    } else if (ext === '.html') {
+      headers['Content-Security-Policy'] = APP_CSP;
+    }
+    if (ext === '.html' && opts.injectUiToken && process.env.AI_HUB_DESKTOP_MODE !== '1') {
+      const html = fs.readFileSync(safePath, 'utf8');
+      const metaTag = `<meta name="hub-ui-token" content="${uiToken}" />`;
+      const injected = html.includes('</head>') ? html.replace('</head>', `  ${metaTag}\n</head>`) : html;
+      headers['Cache-Control'] = 'no-store';
+      res.writeHead(200, headers);
+      res.end(injected);
+      return;
+    }
+    res.writeHead(200, headers);
     fs.createReadStream(safePath).pipe(res);
   }
 
   const server = http.createServer(async (req, res) => {
     try {
-      const hostHdr = String(req.headers.host || '');
-      if (hostHdr && !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHdr)) {
+      const hostHdr = String(req.headers.host || '').trim();
+      if (!hostHdr) {
+        return sendJson(res, 400, { error: '缺少 Host 请求头' });
+      }
+      if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(hostHdr)) {
         return sendJson(res, 403, { error: '禁止非本机 Host 访问' });
       }
       const originHdr = String(req.headers.origin || '');
@@ -203,8 +256,24 @@ function createHubServer() {
         }
       }
 
+      // Per-session UI auth guard for all internal /api/* endpoints (<img> workspace-image excluded)
+      const isPublicImgEndpoint = pathname === '/api/workspace-image' && req.method === 'GET';
+      const isExternalAuthEndpoint = pathname.startsWith('/api/ext/');
+      const isMcpAuthEndpoint = pathname.startsWith('/api/mcp/');
+      if (
+        pathname.startsWith('/api/') &&
+        !isPublicImgEndpoint &&
+        !isExternalAuthEndpoint &&
+        !isMcpAuthEndpoint
+      ) {
+        if (!verifyUiToken(req, urlObj)) {
+          return sendJson(res, 403, { error: '缺少有效的界面会话令牌' });
+        }
+      }
+
       if (req.method === 'GET' && pathname === '/api/events') {
         res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
@@ -254,8 +323,12 @@ function createHubServer() {
         const { decryptSecret } = require('./secret-vault');
         const existing = body.agentId ? agentsManager.getAgentById(body.agentId) : null;
         const rawKey = String(body.apiKey || '').trim();
-        const key = rawKey && !rawKey.includes('****') ? rawKey : decryptSecret(existing?.apiKey || '');
-        const models = await fetchModels(body.baseUrl, key);
+        const usingNewKey = Boolean(rawKey && !rawKey.includes('****'));
+        const key = usingNewKey ? rawKey : decryptSecret(existing?.apiKey || '');
+        // Never send a stored decrypted API key to a caller-overridden baseUrl
+        const targetBaseUrl = !usingNewKey && existing ? (existing.baseUrl || existing.command) : body.baseUrl;
+        if (!targetBaseUrl) return sendJson(res, 400, { error: '缺少接口地址 baseUrl' });
+        const models = await fetchModels(targetBaseUrl, key);
         return sendJson(res, 200, { models });
       }
 
@@ -393,14 +466,14 @@ function createHubServer() {
       }
 
       if (req.method === 'GET' && pathname === '/api/ext/info') {
-        if (!isTrustedUiOrExternal(req, urlObj)) {
+        if (!verifyUiToken(req, urlObj) && !externalController.checkAuth(req, urlObj).ok) {
           return sendJson(res, 403, { error: '仅限本应用界面或携带有效密钥访问' });
         }
         return sendJson(res, 200, externalController.getClientSetupInfo());
       }
 
       if (req.method === 'POST' && pathname === '/api/ext/config') {
-        if (!isTrustedUiOrExternal(req, urlObj)) {
+        if (!verifyUiToken(req, urlObj) && !externalController.checkAuth(req, urlObj).ok) {
           return sendJson(res, 403, { error: '仅限本应用界面或携带有效密钥访问' });
         }
         const body = await readJsonBody(req);
@@ -469,6 +542,17 @@ function createHubServer() {
         return sendJson(res, 200, { ok: true, agent: ag });
       }
 
+      const enabledMatch = pathname.match(/^\/api\/agents\/([^/]+)\/enabled$/);
+      if (enabledMatch && req.method === 'POST') {
+        const agentId = decodeURIComponent(enabledMatch[1]);
+        const body = await readJsonBody(req);
+        const ag = agentsManager.setAgentEnabled(agentId, Boolean(body.enabled));
+        if (!ag) return sendJson(res, 404, { error: '未找到该 AI' });
+        if (!ag.enabled) pool.evictAgent(agentId);
+        refreshAgentsLive();
+        return sendJson(res, 200, { ok: true, agent: ag, manage: agentsManager.getManagementSnapshotCached() });
+      }
+
       const pinMatch = pathname.match(/^\/api\/agents\/([^/]+)\/pin$/);
       if (pinMatch && req.method === 'POST') {
         const agentId = decodeURIComponent(pinMatch[1]);
@@ -530,7 +614,12 @@ function createHubServer() {
           res.end('Not found');
           return;
         }
-        res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'image/png', 'Cache-Control': 'no-cache' });
+        res.writeHead(200, {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Security-Policy': 'sandbox',
+          'Content-Type': MIME_TYPES[ext] || 'image/png',
+          'Cache-Control': 'no-cache',
+        });
         fs.createReadStream(candidate).pipe(res);
         return;
       }
@@ -752,16 +841,16 @@ function createHubServer() {
       }
 
       if (req.method === 'GET' && pathname.startsWith('/extracted-icons/')) {
-        return serveSafeFile(res, EXTRACTED_ICONS_DIR, pathname.slice('/extracted-icons/'.length));
+        return serveSafeFile(res, EXTRACTED_ICONS_DIR, pathname.slice('/extracted-icons/'.length), { sandbox: true });
       }
 
       if (req.method === 'GET' && pathname.startsWith('/user-icons/')) {
-        return serveSafeFile(res, USER_ICONS_DIR, pathname.slice('/user-icons/'.length));
+        return serveSafeFile(res, USER_ICONS_DIR, pathname.slice('/user-icons/'.length), { sandbox: true });
       }
 
       if (req.method === 'GET') {
         const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-        return serveSafeFile(res, PUBLIC_DIR, rel);
+        return serveSafeFile(res, PUBLIC_DIR, rel, { injectUiToken: rel === 'index.html' });
       }
 
       sendJson(res, 404, { error: '未知接口' });
@@ -773,12 +862,18 @@ function createHubServer() {
   return {
     server,
     store,
+    uiToken,
     setHubUrl(hubUrl) {
       pool.setMcpBridge({ hubUrl, mcpToken, signToken: signMcpToken });
       externalController.setHubUrl(hubUrl);
     },
     dispose() {
-      pool.disposeAll();
+      try {
+        pool.disposeAll();
+      } catch (_e) {}
+      try {
+        if (browserRegistry && typeof browserRegistry.dispose === 'function') browserRegistry.dispose();
+      } catch (_e) {}
       for (const client of sseClients) {
         try {
           client.end();
@@ -795,13 +890,26 @@ function createHubServer() {
 function startHubServer(port = Number(process.env.AI_HUB_PORT) || 17880, host = '127.0.0.1') {
   const hub = createHubServer();
   return new Promise((resolve, reject) => {
-    hub.server.once('error', reject);
-    hub.server.listen(port, host, () => {
+    const onListen = () => {
       const addr = hub.server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
       const url = `http://${host}:${actualPort}`;
       hub.setHubUrl(url);
       resolve({ ...hub, port: actualPort, url });
+    };
+    const onError = (err) => {
+      if (err && err.code === 'EADDRINUSE' && port !== 0) {
+        console.warn(`[hub] 端口 ${port} 已被占用，自动切换至空闲端口`);
+        hub.server.once('error', reject);
+        hub.server.listen(0, host, onListen);
+      } else {
+        reject(err);
+      }
+    };
+    hub.server.once('error', onError);
+    hub.server.listen(port, host, () => {
+      hub.server.removeListener('error', onError);
+      onListen();
     });
   });
 }

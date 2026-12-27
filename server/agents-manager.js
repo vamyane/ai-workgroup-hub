@@ -191,7 +191,12 @@ class AgentsManager {
         if (this.onboardingDone === false && Array.isArray(saved.agents)) {
           return saved.agents;
         }
-      } catch (_e) {}
+      } catch (err) {
+        console.error('[agents-manager] agents-config.json 损坏，已备份:', err && err.message ? err.message : err);
+        try {
+          fs.copyFileSync(AGENTS_FILE, `${AGENTS_FILE}.corrupt-${Date.now()}`);
+        } catch (_e) {}
+      }
     }
 
     // Fresh install (no agents-config.json): do NOT ship a hardcoded user-specific list!
@@ -296,12 +301,20 @@ class AgentsManager {
   }
 
   _publicForManage() {
+    const SENSITIVE_ENV_RE = /KEY|TOKEN|SECRET|PASS|AUTH|COOKIE/i;
     return this.agents.map((a) => {
       const copy = { ...a };
       if (copy.mode === 'openai-compat') {
         copy.apiKeyMasked = maskSecret(copy.apiKey || '');
       }
       delete copy.apiKey;
+      if (copy.env && typeof copy.env === 'object' && !Array.isArray(copy.env)) {
+        const maskedEnv = {};
+        for (const [k, v] of Object.entries(copy.env)) {
+          maskedEnv[k] = SENSITIVE_ENV_RE.test(k) && String(v || '').trim() ? '********' : v;
+        }
+        copy.env = maskedEnv;
+      }
       return copy;
     });
   }
@@ -365,9 +378,16 @@ class AgentsManager {
           .map((s) => s.trim())
           .filter(Boolean);
 
+    const existingAg = input.id ? this.getAgentById(String(input.id).toLowerCase()) : null;
     let env = {};
     if (input.env && typeof input.env === 'object' && !Array.isArray(input.env)) {
-      env = input.env;
+      for (const [k, v] of Object.entries(input.env)) {
+        if (v === '********' && existingAg && existingAg.env && existingAg.env[k] !== undefined) {
+          env[k] = existingAg.env[k];
+        } else {
+          env[k] = v;
+        }
+      }
     }
 
     const aliases = Array.isArray(input.aliases)
@@ -377,7 +397,6 @@ class AgentsManager {
           .map((s) => s.trim())
           .filter(Boolean);
 
-    const existingAg = input.id ? this.getAgentById(String(input.id).toLowerCase()) : null;
     const rawKey = input.apiKey !== undefined ? String(input.apiKey || '').trim() : '';
     const storedApiKey =
       mode === 'openai-compat'
@@ -474,6 +493,14 @@ class AgentsManager {
     return ag;
   }
 
+  setAgentEnabled(id, enabled) {
+    const ag = this.getAgentById(id);
+    if (!ag) return null;
+    ag.enabled = Boolean(enabled);
+    this._persist();
+    return ag;
+  }
+
   deleteAgent(id) {
     const idx = this.agents.findIndex((a) => a.id === id);
     if (idx === -1) return false;
@@ -497,12 +524,25 @@ class AgentsManager {
     if (raw.startsWith('data:image/')) {
       const match = raw.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
       if (!match) throw new Error('图片格式无效');
-      const ext = match[1].includes('svg') ? 'svg' : match[1].includes('ico') ? 'ico' : 'png';
+      const mimeSub = match[1].toLowerCase();
+      if (mimeSub.includes('svg')) {
+        throw new Error('出于安全考虑，不支持上传 SVG 图标，请改用 PNG / JPG / WebP / ICO');
+      }
+      const ext = mimeSub.includes('ico')
+        ? 'ico'
+        : mimeSub.includes('webp')
+        ? 'webp'
+        : mimeSub.includes('jpeg') || mimeSub.includes('jpg')
+        ? 'jpg'
+        : 'png';
       const filename = `icon-${crypto.randomBytes(4).toString('hex')}.${ext}`;
       fs.writeFileSync(path.join(USER_ICONS_DIR, filename), Buffer.from(match[2], 'base64'));
       return `/user-icons/${filename}`;
     }
     if (fs.existsSync(raw)) {
+      if (path.extname(raw).toLowerCase() === '.svg') {
+        throw new Error('出于安全考虑，不支持上传 SVG 图标，请改用 PNG / JPG / WebP / ICO');
+      }
       return this.extractIconFromLocalApp(raw);
     }
     throw new Error('找不到图标文件');
@@ -516,10 +556,11 @@ class AgentsManager {
     }
 
     if (mode === 'openai-compat') {
-      const url = String(input.baseUrl || input.command || '').trim();
       const existing = input.id ? this.getAgentById(String(input.id).toLowerCase()) : null;
       const rawKey = String(input.apiKey || '').trim();
-      const effectiveKey = rawKey && !rawKey.includes('****') ? rawKey : decryptSecret(existing?.apiKey || '');
+      const usingNewKey = Boolean(rawKey && !rawKey.includes('****'));
+      const url = !usingNewKey && existing ? String(existing.baseUrl || existing.command || '').trim() : String(input.baseUrl || input.command || '').trim();
+      const effectiveKey = usingNewKey ? rawKey : decryptSecret(existing?.apiKey || '');
       const models = await fetchModels(url, effectiveKey);
       if (models.length === 0) {
         return { ok: false, detail: `无法从 ${url} 获取模型列表，请检查接口地址、API Key 或确认本地模型服务已启动。` };
@@ -600,6 +641,7 @@ class AgentsManager {
           clearTimeout(timer);
           resolve({ ok: false, detail: `无法启动进程：${err.message}` });
         });
+        if (p.stdin) p.stdin.on('error', () => {});
         p.stderr.on('data', (d) => (errOut += d.toString()));
         p.stdout.on('data', (d) => {
           buf += d.toString();

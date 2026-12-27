@@ -399,6 +399,7 @@ class BrowserRegistry {
       stdio: 'ignore',
       windowsHide: false,
     });
+    proc.on('error', () => {});
     if (proc && proc.pid) {
       this._spawnedPids.add(proc.pid);
       proc.once('exit', () => this._spawnedPids.delete(proc.pid));
@@ -417,6 +418,24 @@ class BrowserRegistry {
     }
 
     throw new Error(`${browser.name} 调试端口 (${browser.port}) 启动超时，请重试或切换其他浏览器。`);
+  }
+
+  dispose() {
+    const pids = [...this._spawnedPids];
+    this._spawnedPids.clear();
+    for (const pid of pids) {
+      try {
+        if (process.platform === 'win32') {
+          const k = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          k.on('error', () => {});
+        } else {
+          process.kill(pid, 'SIGTERM');
+        }
+      } catch (_e) {}
+    }
   }
 }
 

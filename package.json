@@ -1,6 +1,6 @@
 {
   "name": "ai-workgroup-hub",
-  "version": "2.6.1",
+  "version": "2.7.0",
   "description": "Local-first multi-AI group chat desktop hub (ACP / MCP / Web / OpenAI-compatible APIs) for Windows",
   "main": "electron/main.js",
   "license": "MIT",

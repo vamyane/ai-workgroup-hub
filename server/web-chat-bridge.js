@@ -1,15 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
-const { spawn } = require('child_process');
-const {
-  getJson,
-  cdpClient,
-  detectDefaultBrowser,
-  FALLBACK_PORTS,
-  GEMINI_DEBUG_PORT,
-} = require('./gemini-web-bridge');
+const { cdpClient } = require('./gemini-web-bridge');
 const { enableTabDownloadDir, snapshotImageSrcs, captureResponseImages } = require('./web-media-saver');
 const { BrowserRegistry } = require('./browser-registry');
 
@@ -119,76 +111,6 @@ function resolveWebSitePreset(webSite, webUrl, agentName) {
   };
 }
 
-async function findSiteTab(preset, allowCreate = true) {
-  for (const port of FALLBACK_PORTS) {
-    const list = await getJson(`http://127.0.0.1:${port}/json`, 800);
-    if (!Array.isArray(list)) continue;
-    const matched = list.find(
-      (t) => t.type === 'page' && t.webSocketDebuggerUrl && preset.urlPattern.test(t.url || '')
-    );
-    if (matched) return { port, tab: matched, justOpened: false };
-    if (allowCreate) {
-      const created =
-        (await getJson(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(preset.url)}`, 2500, 'PUT')) ||
-        (await getJson(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(preset.url)}`, 2500, 'GET'));
-      if (created && created.webSocketDebuggerUrl) {
-        return { port, tab: created, justOpened: true };
-      }
-    }
-  }
-  return null;
-}
-
-async function ensureSiteBrowser(dataDir, preset, onTool) {
-  // Tier 1: reuse already-running CDP browser (shares the exact same window as Gemini!)
-  let found = await findSiteTab(preset, true);
-  if (found) {
-    return { ...found, browserName: '默认调试浏览器', tier: 1 };
-  }
-
-  const browser = detectDefaultBrowser();
-  if (!browser) {
-    throw new Error(`未找到可用的 Chromium 内核浏览器，无法启动 ${preset.name} 网页桥接。`);
-  }
-
-  // Tier 2: launch default browser with debug port
-  if (onTool) onTool(`正在用默认浏览器（${browser.name}）打开 ${preset.name}...`);
-  spawn(browser.exePath, [`--remote-debugging-port=${GEMINI_DEBUG_PORT}`, preset.url], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: false,
-  }).unref();
-
-  for (let i = 0; i < 8; i++) {
-    await sleep(450);
-    found = await findSiteTab(preset, true);
-    if (found) return { ...found, browserName: browser.name, tier: 2 };
-  }
-
-  // Tier 3: dedicated profile under same default browser
-  const profileDir = path.join(dataDir, 'gemini-web-profile');
-  if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
-  if (onTool) onTool(`正在用 ${browser.name} 独立窗口打开 ${preset.name}...`);
-  spawn(
-    browser.exePath,
-    [
-      `--remote-debugging-port=${GEMINI_DEBUG_PORT}`,
-      `--user-data-dir=${profileDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      preset.url,
-    ],
-    { detached: true, stdio: 'ignore', windowsHide: false }
-  ).unref();
-
-  for (let i = 0; i < 22; i++) {
-    await sleep(450);
-    found = await findSiteTab(preset, true);
-    if (found) return { ...found, browserName: browser.name, tier: 3 };
-  }
-  throw new Error(`默认浏览器（${browser.name}）${preset.name} 桥接端口 (${GEMINI_DEBUG_PORT}) 启动超时，请重试一次。`);
-}
-
 async function attachFilesViaCdp(cdp, attachments) {
   const files = (Array.isArray(attachments) ? attachments : [])
     .map((a) => (typeof a === 'string' ? a : a && a.absPath))
@@ -250,6 +172,9 @@ function buildExtractJs(preset, promptSnippet = '') {
 }
 
 async function runWebChatTurn({ dataDir, cwd, agentId, browserRegistry, webSite, webUrl, agentName, promptText, attachments, onChunk, onTool, signal }) {
+  if (signal && signal.aborted) {
+    return { text: '[已手动停止]' };
+  }
   const preset = resolveWebSitePreset(webSite, webUrl, agentName);
   const reg = browserRegistry || new BrowserRegistry(dataDir);
   const { port, tab, justOpened, browser } = await reg.ensureTabForUrl(
@@ -324,9 +249,9 @@ async function runWebChatTurn({ dataDir, cwd, agentId, browserRegistry, webSite,
 
     if (!state || preset.loginPattern.test(state.url || '') || !state.hasEditor) {
       await reg.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
-      return {
-        text: `检测到你的 ${browserName} 尚未登录 ${preset.name}（或页面加载较慢），已自动弹出浏览器窗口（${preset.url}）。确认登录并看到输入框后再发消息即可正常对话。`,
-      };
+      throw new Error(
+        `检测到你的 ${browserName} 尚未登录 ${preset.name}（或页面加载较慢），已自动弹出浏览器窗口（${preset.url}）。确认登录并看到输入框后再发消息即可正常对话。`
+      );
     }
 
     const prevCount = state.respCount || 0;
@@ -461,29 +386,51 @@ async function runWebChatTurn({ dataDir, cwd, agentId, browserRegistry, webSite,
     if (onTool) onTool(`等待 ${preset.name} 网页回复...`);
     let lastText = '';
     let stableTicks = 0;
+    let consecutivePollErrors = 0;
     const start = Date.now();
+    let lastActivityAt = start;
+    const idleLimitMs = 240000;
+    const maxTotalMs = 600000;
 
-    while (Date.now() - start < 120000) {
+    while (Date.now() - start < maxTotalMs && Date.now() - lastActivityAt < idleLimitMs) {
       if (signal && signal.aborted) {
+        try {
+          await evalJs(`(() => {
+            const btn = document.querySelector(${JSON.stringify(preset.stopSel)});
+            if (btn) btn.click();
+          })()`, true);
+        } catch (_e) {}
         return { text: lastText || '[已手动停止]' };
       }
       await sleep(600);
-      const poll = await evalJs(`(() => {
-        ${extractNodesJs}
-        const stopBtn = document.querySelector(${JSON.stringify(preset.stopSel)});
-        const last = nodes.length ? nodes[nodes.length - 1] : null;
-        return {
-          count: nodes.length,
-          generating: Boolean(stopBtn),
-          text: readText(last),
-        };
-      })()`);
+      let poll = null;
+      try {
+        poll = await evalJs(`(() => {
+          ${extractNodesJs}
+          const stopBtn = document.querySelector(${JSON.stringify(preset.stopSel)});
+          const last = nodes.length ? nodes[nodes.length - 1] : null;
+          return {
+            count: nodes.length,
+            generating: Boolean(stopBtn),
+            text: readText(last),
+          };
+        })()`);
+        consecutivePollErrors = 0;
+      } catch (pollErr) {
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors >= 5) {
+          throw new Error(`等待 ${preset.name} 回复时标签页连续无响应：${pollErr.message}`);
+        }
+        continue;
+      }
       if (!poll || poll.__evalError) continue;
+      if (poll.generating) lastActivityAt = Date.now();
       const isNew = (poll.count > prevCount && poll.text) || (poll.text && poll.text !== prevLastText);
       if (isNew) {
         if (poll.text !== lastText) {
           lastText = poll.text;
           stableTicks = 0;
+          lastActivityAt = Date.now();
           if (onChunk) onChunk('', lastText);
         } else {
           stableTicks += 1;
@@ -506,9 +453,10 @@ async function runWebChatTurn({ dataDir, cwd, agentId, browserRegistry, webSite,
       }
     }
 
-    return {
-      text: lastText || `等待 ${preset.name} 网页回复超时，请查看浏览器标签页确认是否需要登录或人机验证。`,
-    };
+    if (lastText) {
+      return { text: lastText };
+    }
+    throw new Error(`等待 ${preset.name} 网页回复超时，请查看浏览器标签页确认是否需要登录或人机验证。`);
   } finally {
     cdp.close();
   }

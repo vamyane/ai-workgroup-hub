@@ -228,7 +228,7 @@
             if (window._sidebarSections) window._sidebarSections.toggleDms();
           },
           onHide: async () => {
-            await api('/api/agents/save', 'POST', { ...agent, enabled: false });
+            await api(`/api/agents/${encodeURIComponent(agent.id)}/enabled`, 'POST', { enabled: false });
             await refreshBootstrap();
           },
           onRemove: async () => {
@@ -957,10 +957,20 @@
   }
 
   function connectEvents() {
-    const es = new EventSource('/api/events');
+    const tokenParam = window.__HUB_UI_TOKEN__ ? `?uiToken=${encodeURIComponent(window.__HUB_UI_TOKEN__)}` : '';
+    const es = new EventSource(`/api/events${tokenParam}`);
+
+    const safeJson = (raw) => {
+      try {
+        return JSON.parse(raw);
+      } catch (_e) {
+        return null;
+      }
+    };
 
     es.addEventListener('agents_changed', (e) => {
-      const payload = JSON.parse(e.data);
+      const payload = safeJson(e.data);
+      if (!payload) return;
       state.agents = payload.agents || [];
       state.agentsMap = new Map(state.agents.map((a) => [a.id, a]));
       state.personas = payload.personas || state.personas;
@@ -977,7 +987,9 @@
     });
 
     es.addEventListener('message_added', (e) => {
-      const { convId, message } = JSON.parse(e.data);
+      const data = safeJson(e.data);
+      if (!data || !data.message) return;
+      const { convId, message } = data;
       const conv = state.conversations.find((c) => c.id === convId);
       if (!conv) return;
       if (!conv.messages.some((m) => m.id === message.id)) {
@@ -991,7 +1003,9 @@
     });
 
     es.addEventListener('message_updated', (e) => {
-      const { convId, msgId, patch } = JSON.parse(e.data);
+      const data = safeJson(e.data);
+      if (!data || !data.patch) return;
+      const { convId, msgId, patch } = data;
       const conv = state.conversations.find((c) => c.id === convId);
       if (!conv) return;
       const msg = conv.messages.find((m) => m.id === msgId);
@@ -1017,7 +1031,8 @@
     });
 
     es.addEventListener('agent_activity', (e) => {
-      const payload = JSON.parse(e.data);
+      const payload = safeJson(e.data);
+      if (!payload) return;
       state.activeAgents = payload.activeAgents || {};
       state.agentHealth = payload.health || {};
       refreshTopbarDock();
@@ -1025,7 +1040,9 @@
     });
 
     es.addEventListener('conv_state', (e) => {
-      const { convId, running } = JSON.parse(e.data);
+      const data = safeJson(e.data);
+      if (!data) return;
+      const { convId, running } = data;
       if (running) state.running[convId] = running;
       else delete state.running[convId];
       renderSidebar();
@@ -1033,7 +1050,9 @@
     });
 
     es.addEventListener('conv_updated', (e) => {
-      const { conversation } = JSON.parse(e.data);
+      const data = safeJson(e.data);
+      if (!data || !data.conversation) return;
+      const { conversation } = data;
       const idx = state.conversations.findIndex((c) => c.id === conversation.id);
       if (idx === -1) state.conversations.unshift(conversation);
       else state.conversations[idx] = conversation;
@@ -1045,7 +1064,9 @@
     });
 
     es.addEventListener('conv_deleted', (e) => {
-      const { convId } = JSON.parse(e.data);
+      const data = safeJson(e.data);
+      if (!data) return;
+      const { convId } = data;
       state.conversations = state.conversations.filter((c) => c.id !== convId);
       if (state.activeConvId === convId) {
         state.activeConvId = state.conversations[0]?.id || null;

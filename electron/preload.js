@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('desktopBridge', {
   isDesktop: true,
   hasMica: process.platform === 'win32',
+  getUiToken: () => ipcRenderer.sendSync('hub:get-ui-token'),
   setNativeTheme: (theme) => ipcRenderer.invoke('hub:set-theme', theme),
   pickDirectory: (defaultPath) => ipcRenderer.invoke('hub:pick-dir', defaultPath),
   pickExecutable: () => ipcRenderer.invoke('hub:pick-exe'),

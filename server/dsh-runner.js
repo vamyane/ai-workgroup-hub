@@ -53,7 +53,7 @@ function ensurePatchFile(dataDir, model, effort) {
   const dir = dataDir || process.env.AI_HUB_DATA_DIR || path.join(__dirname, '..', 'data');
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-  const chosenModel = (model || 'deepseek-flash').trim();
+  const chosenModel = String(model || 'deepseek-flash').trim().replace(/[^a-zA-Z0-9._:/-]/g, '') || 'deepseek-flash';
   const safeEffort = DSH_VALID_EFFORTS.has(effort) ? effort : '';
   const suffix = `${chosenModel.replace(/[^a-zA-Z0-9_-]/g, '_')}-${safeEffort || 'default'}`;
   const patchPath = path.join(dir, `dsh-account-patch-${suffix}.yml`);
@@ -104,6 +104,13 @@ function killProc(proc) {
       spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
     }
   } catch (_e) {}
+}
+
+function abortAllDsh() {
+  for (const [key, proc] of activeProcs.entries()) {
+    killProc(proc);
+    activeProcs.delete(key);
+  }
 }
 
 function abortDshConversation(convId) {
@@ -225,6 +232,7 @@ function _execDshOnce({
       return reject(wrapped);
     }
 
+    if (proc.stdin) proc.stdin.on('error', () => {});
     activeProcs.set(key, proc);
 
     let settled = false;
@@ -236,6 +244,32 @@ function _execDshOnce({
     let thinkingNotified = false;
     let capturedSessionId = existingSessionId || '';
     let hadOutput = false;
+    let hadToolUse = false;
+    let idleTimer = null;
+    let maxTimer = null;
+    const IDLE_MS = 5 * 60 * 1000;
+    const MAX_MS = 20 * 60 * 1000;
+
+    const clearWatchdogs = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (maxTimer) {
+        clearTimeout(maxTimer);
+        maxTimer = null;
+      }
+    };
+
+    const touchWatchdog = () => {
+      if (settled) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (settled) return;
+        killProc(proc);
+        finishReject(new Error('DeepSeek Harness 响应超时（超过 5 分钟无新输出）'), 'timeout_idle');
+      }, IDLE_MS);
+    };
 
     const persistSession = (sid) => {
       if (!sid) return;
@@ -249,6 +283,7 @@ function _execDshOnce({
     const finishResolve = (val) => {
       if (settled) return;
       settled = true;
+      clearWatchdogs();
       activeProcs.delete(key);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       resolve(val);
@@ -257,12 +292,21 @@ function _execDshOnce({
     const finishReject = (err, rawError = '') => {
       if (settled) return;
       settled = true;
+      clearWatchdogs();
       activeProcs.delete(key);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       err.rawError = rawError || err.message || '';
       err.hadOutput = hadOutput;
+      err.hadToolUse = hadToolUse;
       reject(err);
     };
+
+    touchWatchdog();
+    maxTimer = setTimeout(() => {
+      if (settled) return;
+      killProc(proc);
+      finishReject(new Error('DeepSeek Harness 响应超时（已达 20 分钟总上限）'), 'timeout_max');
+    }, MAX_MS);
 
     const onAbort = () => {
       aborted = true;
@@ -285,6 +329,7 @@ function _execDshOnce({
 
     const handleEvent = (ev) => {
       if (!ev || typeof ev !== 'object') return;
+      touchWatchdog();
       if (ev.type === 'error') {
         const rawMsg = String(ev.message || (ev.error && ev.error.message) || '');
         const errCode = String(ev.code || (ev.error && ev.error.code) || 'error');
@@ -309,9 +354,12 @@ function _execDshOnce({
         if (onChunk) onChunk(ev.text, fullText);
         return;
       }
-      if ((ev.type === 'tool_use' || ev.type === 'tool_call') && onTool) {
-        const label = ev.name || ev.title || '正在执行工具...';
-        onTool(String(label));
+      if (ev.type === 'tool_use' || ev.type === 'tool_call') {
+        hadToolUse = true;
+        if (onTool) {
+          const label = ev.name || ev.title || '正在执行工具...';
+          onTool(String(label));
+        }
         return;
       }
       if (ev.type === 'status' && ev.phase === 'step_end' && ev.usage) {
@@ -457,6 +505,7 @@ async function runDshTurn({
     const canRetry =
       Boolean(existingSessionId) &&
       !err.hadOutput &&
+      !err.hadToolUse &&
       !(signal && signal.aborted) &&
       isMissingSessionError(err.rawError || err.message);
 
@@ -495,6 +544,7 @@ module.exports = {
   runDshTurn,
   getDshCapabilities,
   abortDshConversation,
+  abortAllDsh,
   resetDshConversation,
   resetDshAgentSession,
   evictDshAgent,

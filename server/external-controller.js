@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { resolveNodeExe } = require('./agent-detector');
+const { encryptSecret, decryptSecret } = require('./secret-vault');
 
 const EXTERNAL_TOOLS = [
   {
@@ -37,7 +38,7 @@ const EXTERNAL_TOOLS = [
         text: { type: 'string', description: '任务正文，可用 @成员名 或 @所有人 指定执行者' },
         senderName: { type: 'string', description: '发件人显示名（默认 Muse）' },
         wait: { type: 'boolean', description: '是否等待执行完成再返回结果（默认 true）' },
-        timeoutSec: { type: 'number', description: '等待超时秒数（10~1200，默认 600）' },
+        timeoutSec: { type: 'number', description: '等待超时秒数（10~1200，默认 1200）' },
       },
       required: ['text'],
     },
@@ -51,7 +52,7 @@ const EXTERNAL_TOOLS = [
         convId: { type: 'string', description: '群聊 ID（默认 group-all）' },
         msgId: { type: 'string', description: '包含 @点名 的 AI 消息 ID' },
         wait: { type: 'boolean', description: '是否等待接力完成再返回（默认 true）' },
-        timeoutSec: { type: 'number', description: '等待超时秒数（10~1200，默认 600）' },
+        timeoutSec: { type: 'number', description: '等待超时秒数（10~1200，默认 1200）' },
       },
       required: ['msgId'],
     },
@@ -121,18 +122,38 @@ class ExternalController {
   _loadOrInit() {
     try {
       if (fs.existsSync(this.configPath)) {
-        const parsed = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
+        const rawText = fs.readFileSync(this.configPath, 'utf8');
+        const parsed = JSON.parse(rawText);
         if (parsed && typeof parsed.token === 'string' && parsed.token.length >= 16) {
-          return {
-            version: 1,
-            enabled: parsed.enabled !== false,
-            token: parsed.token,
-          };
+          const isEncrypted = parsed.token.startsWith('enc:') || parsed.token.startsWith('b64:');
+          const decrypted = decryptSecret(parsed.token);
+          if (decrypted && decrypted.length >= 16) {
+            const cfg = {
+              version: 2,
+              enabled: parsed.enabled !== false,
+              token: decrypted,
+            };
+            // Migrate legacy plaintext token on disk to secret-vault encryption
+            if (!isEncrypted) this._save(cfg);
+            return cfg;
+          }
+          console.error('[external-api] 密钥无法解密，已备份原文件并生成新配置');
         }
+        const backup = `${this.configPath}.corrupt-${Date.now()}`;
+        try {
+          fs.copyFileSync(this.configPath, backup);
+        } catch (_e) {}
       }
-    } catch (_e) {}
+    } catch (err) {
+      console.error('[external-api] 配置文件损坏，已备份:', err && err.message ? err.message : err);
+      try {
+        if (fs.existsSync(this.configPath)) {
+          fs.copyFileSync(this.configPath, `${this.configPath}.corrupt-${Date.now()}`);
+        }
+      } catch (_e) {}
+    }
     const initial = {
-      version: 1,
+      version: 2,
       enabled: true,
       token: crypto.randomBytes(16).toString('hex'),
     };
@@ -143,8 +164,13 @@ class ExternalController {
   _save(cfg = this.config) {
     try {
       if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
+      const persisted = {
+        version: 2,
+        enabled: cfg.enabled !== false,
+        token: encryptSecret(cfg.token),
+      };
       const tmp = `${this.configPath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf8');
       fs.renameSync(tmp, this.configPath);
     } catch (_e) {}
   }
@@ -275,7 +301,7 @@ class ExternalController {
       taskPromise.catch((err) => console.error('[external task error]', err));
       return { started: true, convId: conv.id };
     }
-    const ms = Math.min(Math.max(Number(timeoutSec) || 600, 10), 1200) * 1000;
+    const ms = Math.min(Math.max(Number(timeoutSec) || 1200, 10), 1200) * 1000;
     let timer = null;
     const timeoutPromise = new Promise((resolve) => {
       timer = setTimeout(() => resolve({ __timedOut: true }), ms);
@@ -287,9 +313,23 @@ class ExternalController {
     if (timer) clearTimeout(timer);
     if (outcome.__error) throw outcome.__error;
     const { replies, systemNotices } = this._collectReplies(conv, prevIds);
+    if (outcome.__timedOut) {
+      return {
+        completed: false,
+        timedOut: true,
+        stillRunning: true,
+        note: '任务仍在后台运行，请勿重复派发；可稍后调用 read_messages / get_status 查看进展，或调用 stop_conversation 停止。',
+        convId: conv.id,
+        replies,
+        systemNotices,
+      };
+    }
+    const allErrored = replies.length > 0 && replies.every((r) => r.status === 'error');
+    const anyErrored = replies.some((r) => r.status === 'error');
     return {
-      completed: !outcome.__timedOut,
-      timedOut: Boolean(outcome.__timedOut),
+      completed: !allErrored,
+      timedOut: false,
+      hadError: anyErrored,
       convId: conv.id,
       replies,
       systemNotices,
@@ -456,7 +496,7 @@ class ExternalController {
           result: {
             protocolVersion: (params && params.protocolVersion) || '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: 'ai-workgroup-hub', version: '2.6.0' },
+            serverInfo: { name: 'ai-workgroup-hub', version: '2.7.0' },
           },
         });
       }
