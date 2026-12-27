@@ -251,8 +251,19 @@ class GroupRouter {
     const hits = [];
     for (const c of candidates) {
       const token = `@${c.alias.toLowerCase()}`;
-      const idx = lower.indexOf(token);
-      if (idx !== -1) hits.push({ id: c.id, idx });
+      const endsWithAsciiWord = /[a-z0-9_]$/i.test(token);
+      let from = 0;
+      while (from <= lower.length - token.length) {
+        const idx = lower.indexOf(token, from);
+        if (idx === -1) break;
+        const nextChar = lower[idx + token.length] || '';
+        const boundaryOk = !endsWithAsciiWord || !/[a-z0-9_]/i.test(nextChar);
+        if (boundaryOk) {
+          hits.push({ id: c.id, idx });
+          break;
+        }
+        from = idx + 1;
+      }
     }
     hits.sort((a, b) => a.idx - b.idx);
     for (const h of hits) {
@@ -305,74 +316,76 @@ class GroupRouter {
     this.runningConvs.set(conv.id, runState);
     this.broadcast('conv_state', { convId: conv.id, running: runState });
 
-    const allowedRoot = resolveRootBoundary(conv.workspaceDir, this.store.state.unifiedRootDir);
-    const persona = (this.store.state.personas && this.store.state.personas[agent.id]) || '';
-    const isWebAgent = agent.mode === 'gemini-web' || agent.mode === 'web-bridge';
-    const baseUserPrompt = userText || '请查看我发送的附件并回复。';
+    try {
+      const allowedRoot = resolveRootBoundary(conv.workspaceDir, this.store.state.unifiedRootDir);
+      const persona = (this.store.state.personas && this.store.state.personas[agent.id]) || '';
+      const isWebAgent = agent.mode === 'gemini-web' || agent.mode === 'web-bridge';
+      const baseUserPrompt = userText || '请查看我发送的附件并回复。';
 
-    const localAttNote =
-      !isWebAgent && attachments.length
-        ? `\n\n【用户随消息发送的本地附件】\n${attachments.map((a) => `- ${a.name}（路径：${a.absPath}）`).join('\n')}`
-        : '';
+      const localAttNote =
+        !isWebAgent && attachments.length
+          ? `\n\n【用户随消息发送的本地附件】\n${attachments.map((a) => `- ${a.name}（路径：${a.absPath}）`).join('\n')}`
+          : '';
 
-    const saved =
-      this.sessionStore && typeof this.sessionStore.get === 'function'
-        ? this.sessionStore.get(conv.id, agent.id)
-        : null;
-    const primeKey = `${conv.id}::${agent.id}`;
-    const alreadyPrimedFlag = this.primedSessions.has(primeKey) || Boolean(saved && saved.primed);
+      const saved =
+        this.sessionStore && typeof this.sessionStore.get === 'function'
+          ? this.sessionStore.get(conv.id, agent.id)
+          : null;
+      const primeKey = `${conv.id}::${agent.id}`;
+      const alreadyPrimedFlag = this.primedSessions.has(primeKey) || Boolean(saved && saved.primed);
 
-    const promptBuilder = (hasPriorContext, excludeIds) => {
-      if (hasPriorContext && alreadyPrimedFlag) {
-        return `${baseUserPrompt}${localAttNote}`;
-      }
-      // Fresh / unresumed session: inject persona/workspace + compact recap of current topic
-      const topicMsgs = this._getCurrentTopicMessages(conv, excludeIds);
-      const lastIdx = topicMsgs.length - 1;
-      const priorMsgs = lastIdx >= 0 && topicMsgs[lastIdx].role === 'user' ? topicMsgs.slice(0, lastIdx) : topicMsgs;
-      const recapLines = [];
-      let recapChars = 0;
-      for (let i = priorMsgs.length - 1; i >= Math.max(0, priorMsgs.length - 8); i--) {
-        const m = priorMsgs[i];
-        const speaker = m.role === 'user' ? '用户' : m.senderName || agent.name;
-        const snippet = String(m.text || '').trim().slice(0, 800);
-        if (!snippet) continue;
-        if (recapChars + snippet.length > 6000 && recapLines.length > 0) break;
-        recapChars += snippet.length;
-        recapLines.unshift(`${speaker}：${snippet}`);
-      }
-      const recapBlock = recapLines.length ? `[本话题此前对话记录]\n${recapLines.join('\n')}` : '';
-
-      const parts = [];
-      if (isWebAgent) {
-        if (persona) parts.push(`【你的角色分工】\n${persona}`);
-        if (agent.renamedFrom && agent.renamedFrom !== agent.name) {
-          parts.push(`（后续请以「${agent.name}」这个称呼交流。）`);
+      const promptBuilder = (hasPriorContext, excludeIds) => {
+        if (hasPriorContext && alreadyPrimedFlag) {
+          return `${baseUserPrompt}${localAttNote}`;
         }
+        // Fresh / unresumed session: inject persona/workspace + compact recap of current topic
+        const topicMsgs = this._getCurrentTopicMessages(conv, excludeIds);
+        const lastIdx = topicMsgs.length - 1;
+        const priorMsgs = lastIdx >= 0 && topicMsgs[lastIdx].role === 'user' ? topicMsgs.slice(0, lastIdx) : topicMsgs;
+        const recapLines = [];
+        let recapChars = 0;
+        for (let i = priorMsgs.length - 1; i >= Math.max(0, priorMsgs.length - 8); i--) {
+          const m = priorMsgs[i];
+          const speaker = m.role === 'user' ? '用户' : m.senderName || agent.name;
+          const snippet = String(m.text || '').trim().slice(0, 800);
+          if (!snippet) continue;
+          if (recapChars + snippet.length > 6000 && recapLines.length > 0) break;
+          recapChars += snippet.length;
+          recapLines.unshift(`${speaker}：${snippet}`);
+        }
+        const recapBlock = recapLines.length ? `[本话题此前对话记录]\n${recapLines.join('\n')}` : '';
+
+        const parts = [];
+        if (isWebAgent) {
+          if (persona) parts.push(`【你的角色分工】\n${persona}`);
+          if (agent.renamedFrom && agent.renamedFrom !== agent.name) {
+            parts.push(`（后续请以「${agent.name}」这个称呼交流。）`);
+          }
+          if (recapBlock) parts.push(recapBlock);
+          parts.push(baseUserPrompt);
+          return parts.join('\n\n');
+        }
+        if (persona) parts.push(`【你的角色分工】\n${persona}`);
+        parts.push(`【当前称呼】你的名字是「${agent.name}」。`);
+        parts.push(
+          `默认产出目录：${conv.workspaceDir}（生成的文档、代码、素材请优先保存在此目录；需要参考电脑上已有项目时可自由读取）。`
+        );
         if (recapBlock) parts.push(recapBlock);
-        parts.push(baseUserPrompt);
-        return parts.join('\n\n');
+        return `${parts.join('\n\n')}\n\n${baseUserPrompt}${localAttNote}`;
+      };
+
+      const openaiHistory =
+        agent.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, false, agent) : null;
+
+      await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
+        promptBuilder,
+        openaiHistory,
+      });
+    } finally {
+      if (this.runningConvs.get(conv.id) === runState) {
+        this.runningConvs.delete(conv.id);
+        this.broadcast('conv_state', { convId: conv.id, running: null });
       }
-      if (persona) parts.push(`【你的角色分工】\n${persona}`);
-      parts.push(`【当前称呼】你的名字是「${agent.name}」。`);
-      parts.push(
-        `默认产出目录：${conv.workspaceDir}（生成的文档、代码、素材请优先保存在此目录；需要参考电脑上已有项目时可自由读取）。`
-      );
-      if (recapBlock) parts.push(recapBlock);
-      return `${parts.join('\n\n')}\n\n${baseUserPrompt}${localAttNote}`;
-    };
-
-    const openaiHistory =
-      agent.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, false, agent) : null;
-
-    await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
-      promptBuilder,
-      openaiHistory,
-    });
-
-    if (this.runningConvs.get(conv.id) === runState) {
-      this.runningConvs.delete(conv.id);
-      this.broadcast('conv_state', { convId: conv.id, running: null });
     }
   }
 
@@ -487,129 +500,126 @@ class GroupRouter {
     const runState = { cancelled: false, currentAgentId: initialQueue[0], hop: 0, maxHops };
     this.runningConvs.set(conv.id, runState);
 
-    if (conv.parallelMode) {
-      let wave = [...initialQueue];
-      let round = 0;
-      const runMaxRounds = mentionAll ? 1 : maxRounds;
-      runState.maxHops = runMaxRounds;
+    try {
+      if (conv.parallelMode) {
+        let wave = [...initialQueue];
+        let round = 0;
+        const runMaxRounds = mentionAll ? 1 : maxRounds;
+        runState.maxHops = runMaxRounds;
 
-      while (wave.length > 0 && !runState.cancelled) {
-        if (round >= runMaxRounds) {
+        while (wave.length > 0 && !runState.cancelled) {
+          if (round >= runMaxRounds) {
+            const limitMsg = this.store.appendMessage(conv.id, {
+              role: 'system',
+              text: `已自动配合接力 ${runMaxRounds} 轮，自动暂停等你拍板（可点击消息下方「唤醒被 @ 成员接力」继续）。`,
+              status: 'done',
+            });
+            this.broadcast('message_added', { convId: conv.id, message: limitMsg });
+            break;
+          }
+
+          round += 1;
+          runState.hop = round;
+          runState.currentAgentId = wave[0];
+          this.broadcast('conv_state', { convId: conv.id, running: { ...runState, parallel: wave.length > 1 } });
+
+          const roundRelayCtx = round === 1 ? relayContextMsg : null;
+          const roundAtts = round === 1 ? attachments : [];
+          const results = await Promise.all(
+            wave.map(async (agentId) => {
+              const ag = this.agentsMap.get(agentId);
+              if (!ag) return { agentId, mentionSourceText: '' };
+              const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
+                this._buildGroupPrompt(
+                  conv,
+                  ag,
+                  allowedRoot,
+                  roundAtts,
+                  hasPriorContext,
+                  excludeIds,
+                  onDeliveredSnap,
+                  roundRelayCtx
+                );
+              const openaiHistory =
+                ag.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, ag) : null;
+              const res = await this._executeAgentBubble(conv, ag, null, runState, allowedRoot, roundAtts, {
+                promptBuilder,
+                openaiHistory,
+              });
+              return { agentId, mentionSourceText: (res && res.mentionSourceText) || '' };
+            })
+          );
+
+          if (runState.cancelled || mentionAll) break;
+
+          const nextWave = [];
+          for (const r of results) {
+            if (!r.mentionSourceText) continue;
+            const downstream = this._extractRelayTargets(r.mentionSourceText, conv, r.agentId, false);
+            for (const targetId of downstream) {
+              if (!nextWave.includes(targetId)) nextWave.push(targetId);
+            }
+          }
+          wave = nextWave;
+        }
+        return;
+      }
+
+      const queue = [...initialQueue];
+      const initialSet = new Set(initialQueue);
+      while (queue.length > 0 && !runState.cancelled) {
+        if (runState.hop >= maxHops) {
           const limitMsg = this.store.appendMessage(conv.id, {
             role: 'system',
-            text: `已自动配合接力 ${runMaxRounds} 轮，自动暂停等你拍板（可点击消息下方「唤醒被 @ 成员接力」继续）。`,
+            text: `已自动配合接力 ${maxHops} 棒，自动暂停等你拍板（防止后台无限互聊消耗额度；如需继续可直接 @对应成员或点消息下方接力按钮）。`,
             status: 'done',
           });
           this.broadcast('message_added', { convId: conv.id, message: limitMsg });
           break;
         }
 
-        round += 1;
-        runState.hop = round;
-        runState.currentAgentId = wave[0];
-        this.broadcast('conv_state', { convId: conv.id, running: { ...runState, parallel: wave.length > 1 } });
+        const nextAgentId = queue.shift();
+        const agent = this.agentsMap.get(nextAgentId);
+        if (!agent) continue;
 
-        const roundRelayCtx = round === 1 ? relayContextMsg : null;
-        const roundAtts = round === 1 ? attachments : [];
-        const results = await Promise.all(
-          wave.map(async (agentId) => {
-            const ag = this.agentsMap.get(agentId);
-            if (!ag) return { agentId, mentionSourceText: '' };
-            const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
-              this._buildGroupPrompt(
-                conv,
-                ag,
-                allowedRoot,
-                roundAtts,
-                hasPriorContext,
-                excludeIds,
-                onDeliveredSnap,
-                roundRelayCtx
-              );
-            const openaiHistory =
-              ag.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, ag) : null;
-            const res = await this._executeAgentBubble(conv, ag, null, runState, allowedRoot, roundAtts, {
-              promptBuilder,
-              openaiHistory,
-            });
-            return { agentId, mentionSourceText: (res && res.mentionSourceText) || '' };
-          })
-        );
+        runState.hop += 1;
+        runState.currentAgentId = agent.id;
+        this.broadcast('conv_state', { convId: conv.id, running: { ...runState } });
 
-        if (runState.cancelled || mentionAll) break;
+        const useRelayCtx = relayContextMsg && initialSet.has(agent.id) ? relayContextMsg : null;
+        const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
+          this._buildGroupPrompt(
+            conv,
+            agent,
+            allowedRoot,
+            attachments,
+            hasPriorContext,
+            excludeIds,
+            onDeliveredSnap,
+            useRelayCtx
+          );
+        const openaiHistory =
+          agent.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, agent) : null;
+        const res = await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
+          promptBuilder,
+          openaiHistory,
+        });
 
-        const nextWave = [];
-        for (const r of results) {
-          if (!r.mentionSourceText) continue;
-          const downstream = this._extractRelayTargets(r.mentionSourceText, conv, r.agentId, false);
+        if (runState.cancelled) break;
+
+        const mentionText = (res && res.mentionSourceText) || '';
+        if (mentionText && !mentionAll) {
+          const downstream = this._extractRelayTargets(mentionText, conv, agent.id, false);
           for (const targetId of downstream) {
-            if (!nextWave.includes(targetId)) nextWave.push(targetId);
+            if (!queue.includes(targetId)) queue.push(targetId);
           }
         }
-        wave = nextWave;
       }
-
+    } finally {
       if (this.runningConvs.get(conv.id) === runState) {
         this.runningConvs.delete(conv.id);
         this.broadcast('conv_state', { convId: conv.id, running: null });
       }
-      return;
-    }
-
-    const queue = [...initialQueue];
-    const initialSet = new Set(initialQueue);
-    while (queue.length > 0 && !runState.cancelled) {
-      if (runState.hop >= maxHops) {
-        const limitMsg = this.store.appendMessage(conv.id, {
-          role: 'system',
-          text: `已自动配合接力 ${maxHops} 棒，自动暂停等你拍板（防止后台无限互聊消耗额度；如需继续可直接 @对应成员或点消息下方接力按钮）。`,
-          status: 'done',
-        });
-        this.broadcast('message_added', { convId: conv.id, message: limitMsg });
-        break;
-      }
-
-      const nextAgentId = queue.shift();
-      const agent = this.agentsMap.get(nextAgentId);
-      if (!agent) continue;
-
-      runState.hop += 1;
-      runState.currentAgentId = agent.id;
-      this.broadcast('conv_state', { convId: conv.id, running: { ...runState } });
-
-      const useRelayCtx = relayContextMsg && initialSet.has(agent.id) ? relayContextMsg : null;
-      const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
-        this._buildGroupPrompt(
-          conv,
-          agent,
-          allowedRoot,
-          attachments,
-          hasPriorContext,
-          excludeIds,
-          onDeliveredSnap,
-          useRelayCtx
-        );
-      const openaiHistory =
-        agent.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, agent) : null;
-      const res = await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
-        promptBuilder,
-        openaiHistory,
-      });
-
-      if (runState.cancelled) break;
-
-      const mentionText = (res && res.mentionSourceText) || '';
-      if (mentionText && !mentionAll) {
-        const downstream = this._extractRelayTargets(mentionText, conv, agent.id, false);
-        for (const targetId of downstream) {
-          if (!queue.includes(targetId)) queue.push(targetId);
-        }
-      }
-    }
-
-    if (this.runningConvs.get(conv.id) === runState) {
-      this.runningConvs.delete(conv.id);
-      this.broadcast('conv_state', { convId: conv.id, running: null });
     }
   }
 
@@ -692,15 +702,22 @@ class GroupRouter {
   }
 
   async _executeAgentBubble(conv, agent, promptText, runState, allowedRoot, attachments = [], opts = {}) {
-    const bubble = this.store.appendMessage(conv.id, {
-      role: 'agent',
-      agentId: agent.id,
-      senderName: agent.name,
-      text: '',
-      status: 'streaming',
-      toolHint: '正在连接本地引擎...',
-      touchedFiles: [],
-    });
+    let bubble;
+    try {
+      bubble = this.store.appendMessage(conv.id, {
+        role: 'agent',
+        agentId: agent.id,
+        senderName: agent.name,
+        text: '',
+        status: 'streaming',
+        toolHint: '正在连接本地引擎...',
+        touchedFiles: [],
+      });
+    } catch (appendErr) {
+      console.error('[group-router] 写入消息气泡失败:', appendErr && appendErr.message ? appendErr.message : appendErr);
+      return { replyText: '', mentionSourceText: '' };
+    }
+    if (!bubble) return { replyText: '', mentionSourceText: '' };
     this.broadcast('message_added', { convId: conv.id, message: bubble });
 
     let beforeSnap = new Map();

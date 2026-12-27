@@ -24,7 +24,7 @@ if (process.platform === 'win32') {
   app.setAppUserModelId(APP_ID);
 }
 
-const qaIdx = process.argv.indexOf('--qa-capture');
+const qaIdx = !app.isPackaged ? process.argv.indexOf('--qa-capture') : -1;
 const qaOutDir = qaIdx !== -1 ? process.argv[qaIdx + 1] : null;
 
 if (!qaOutDir) {
@@ -79,6 +79,7 @@ async function createMainWindow(serverUrl, initialTheme) {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       spellcheck: false,
     },
   });
@@ -256,12 +257,14 @@ function registerIpc() {
   ipcMain.handle('hub:open-folder', async (event, dirPath) => {
     if (!isTrustedSender(event)) return false;
     if (dirPath && typeof dirPath === 'string' && fs.existsSync(dirPath)) {
+      let realDir = '';
       try {
-        if (!fs.statSync(dirPath).isDirectory()) return false;
+        realDir = fs.realpathSync(dirPath);
+        if (!fs.statSync(realDir).isDirectory()) return false;
       } catch (_e) {
         return false;
       }
-      await shell.openPath(dirPath);
+      await shell.openPath(realDir);
       return true;
     }
     return false;

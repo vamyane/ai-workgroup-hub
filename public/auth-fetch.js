@@ -9,14 +9,32 @@
       }
     } catch (_e) {}
     try {
-      const meta = document.querySelector('meta[name="hub-ui-token"]');
-      if (meta && meta.content) return String(meta.content).trim();
+      const params = new URLSearchParams(window.location.search || '');
+      const qsTok = String(params.get('uiToken') || '').trim();
+      if (qsTok) {
+        try {
+          sessionStorage.setItem('hub_ui_token', qsTok);
+        } catch (_e) {}
+        params.delete('uiToken');
+        const nextQuery = params.toString();
+        const cleanUrl = window.location.pathname + (nextQuery ? `?${nextQuery}` : '') + (window.location.hash || '');
+        window.history.replaceState(null, '', cleanUrl);
+        return qsTok;
+      }
+    } catch (_e) {}
+    try {
+      const saved = String(sessionStorage.getItem('hub_ui_token') || '').trim();
+      if (saved) return saved;
     } catch (_e) {}
     return '';
   }
 
   const token = resolveUiToken();
-  window.__HUB_UI_TOKEN__ = token;
+
+  window.createHubEventSource = function () {
+    const qs = token ? `?uiToken=${encodeURIComponent(token)}` : '';
+    return new EventSource(`/api/events${qs}`);
+  };
 
   const origFetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
@@ -45,7 +63,7 @@
       }
     }
 
-    if (!isSameOriginApi || !window.__HUB_UI_TOKEN__) {
+    if (!isSameOriginApi || !token) {
       return origFetch(input, init);
     }
 
@@ -54,7 +72,7 @@
       nextInit.headers || (typeof Request !== 'undefined' && input instanceof Request ? input.headers : undefined)
     );
     if (!headers.has('X-Hub-Ui-Token')) {
-      headers.set('X-Hub-Ui-Token', window.__HUB_UI_TOKEN__);
+      headers.set('X-Hub-Ui-Token', token);
     }
     nextInit.headers = headers;
     return origFetch(input, nextInit);

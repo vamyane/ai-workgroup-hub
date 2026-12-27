@@ -957,8 +957,10 @@
   }
 
   function connectEvents() {
-    const tokenParam = window.__HUB_UI_TOKEN__ ? `?uiToken=${encodeURIComponent(window.__HUB_UI_TOKEN__)}` : '';
-    const es = new EventSource(`/api/events${tokenParam}`);
+    const es =
+      typeof window.createHubEventSource === 'function'
+        ? window.createHubEventSource()
+        : new EventSource('/api/events');
 
     const safeJson = (raw) => {
       try {

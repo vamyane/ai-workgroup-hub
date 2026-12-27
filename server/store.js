@@ -124,8 +124,8 @@ class HubStore {
               }
             }
           }
-          this.syncWithAgents(agents, parsed);
-          if (normalized) this.save(parsed);
+          const syncedDirty = this.syncWithAgents(agents, parsed);
+          if (normalized || syncedDirty) this.save(parsed);
           return parsed;
         }
       } catch (err) {
@@ -144,6 +144,7 @@ class HubStore {
     if (!targetState.personas) targetState.personas = {};
     const enabledIds = new Set(enabledAgents.map((a) => a.id));
     const rootDir = targetState.unifiedRootDir || DEFAULT_WORKSPACE;
+    let dirty = false;
 
     for (const agent of enabledAgents) {
       let dm = targetState.conversations.find((c) => c.type === 'dm' && c.agentId === agent.id);
@@ -166,28 +167,33 @@ class HubStore {
             },
           ],
         });
+        dirty = true;
       } else {
-        dm.name = agent.name;
-        dm.hidden = false;
+        if (dm.name !== agent.name) { dm.name = agent.name; dirty = true; }
+        if (dm.hidden) { dm.hidden = false; dirty = true; }
       }
     }
 
     // Preserve disabled agents' DM history & custom group membership instead of deleting them
     for (const c of targetState.conversations) {
       if (c.type === 'dm') {
-        c.hidden = !enabledIds.has(c.agentId);
+        const nextHidden = !enabledIds.has(c.agentId);
+        if (Boolean(c.hidden) !== nextHidden) { c.hidden = nextHidden; dirty = true; }
       } else if (c.type === 'group' && Array.isArray(c.members)) {
         if (c.id === 'group-all') {
+          const prevLen = c.members.length;
           for (const id of enabledIds) {
             if (!c.members.includes(id)) c.members.push(id);
           }
           c.members = c.members.filter((id) => enabledIds.has(id));
+          if (c.members.length !== prevLen) dirty = true;
         }
-        if (c.leaderId && !enabledIds.has(c.leaderId)) c.leaderId = '';
+        if (c.leaderId && !enabledIds.has(c.leaderId)) { c.leaderId = ''; dirty = true; }
       }
     }
 
     if (targetState === this.state) this.save();
+    return dirty;
   }
 
   save(stateObj = this.state) {

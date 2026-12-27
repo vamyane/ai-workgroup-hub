@@ -253,6 +253,7 @@ html.is-desktop .win11-titlebar {
 .dock-dot.ok { background: #10B981; }
 .dock-dot.warn { background: #F59E0B; }
 .dock-dot.off { background: #94A3B8; }
+.dock-dot.idle { background: #64748B; }
 .dock-dot.working {
   background: var(--accent);
   animation: pulse 0.9s infinite ease-in-out;
@@ -562,6 +563,7 @@ html.is-desktop .win11-titlebar {
 .status-dot.ok { background: #10B981; }
 .status-dot.warn { background: #F59E0B; }
 .status-dot.off { background: #94A3B8; }
+.status-dot.idle { background: #64748B; }
 
 .wave-bars {
   display: inline-flex;

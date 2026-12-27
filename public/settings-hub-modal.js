@@ -95,7 +95,7 @@
             </label>
             <label class="onboard-radio">
               <input type="radio" name="hubGuardMode" value="strict" ${guardMode === 'strict' ? 'checked' : ''} />
-              <span><strong>严格限制写入</strong>：允许任意只读，拦截工作区外的文件写入与修改</span>
+              <span><strong>严格权限提醒（启发式）</strong>：在 ACP 权限申请阶段检查常见写操作与越界路径并提醒/拦截；不是操作系统沙箱，自治 CLI 工具仍按自身策略运行</span>
             </label>
           </div>
         </div>

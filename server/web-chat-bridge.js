@@ -435,7 +435,7 @@ async function runWebChatTurn({ dataDir, cwd, agentId, browserRegistry, webSite,
         } else {
           stableTicks += 1;
         }
-        if (!poll.generating && stableTicks >= 3) {
+        if (!poll.generating && stableTicks >= 5) {
           const savedImages = await captureResponseImages(cdp, {
             containerSelector: imgContainerSel,
             saveDir: mediaSaveDir,
@@ -453,10 +453,17 @@ async function runWebChatTurn({ dataDir, cwd, agentId, browserRegistry, webSite,
       }
     }
 
-    if (lastText) {
-      return { text: lastText };
-    }
-    throw new Error(`等待 ${preset.name} 网页回复超时，请查看浏览器标签页确认是否需要登录或人机验证。`);
+    try {
+      await evalJs(`(() => {
+        const btn = document.querySelector(${JSON.stringify(preset.stopSel)});
+        if (btn) btn.click();
+      })()`, true);
+    } catch (_e) {}
+    throw new Error(
+      lastText
+        ? `等待 ${preset.name} 网页回复超时（已生成部分内容，请检查浏览器标签页是否中断）。`
+        : `等待 ${preset.name} 网页回复超时，请查看浏览器标签页确认是否需要登录或人机验证。`
+    );
   } finally {
     cdp.close();
   }

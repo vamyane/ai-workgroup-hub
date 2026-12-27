@@ -513,9 +513,12 @@ class AgentsManager {
   }
 
   extractIconFromLocalApp(filePath, targetId) {
+    if (path.extname(String(filePath || '')).toLowerCase() === '.svg') {
+      throw new Error('出于安全考虑，不支持导入 SVG 图标，请改用 PNG / JPG / WebP / ICO / EXE / LNK');
+    }
     const outId = targetId || `pick-${crypto.randomBytes(3).toString('hex')}`;
     const iconUrl = extractIconFromPath(filePath, outId);
-    if (!iconUrl) throw new Error('无法从该文件提取图标，请选择 .exe / .lnk / .ico / .png / .svg 文件');
+    if (!iconUrl) throw new Error('无法从该文件提取图标，请选择 .exe / .lnk / .ico / .png 文件');
     return iconUrl;
   }
 

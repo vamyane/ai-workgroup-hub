@@ -97,7 +97,7 @@
       </div>
 
       <div class="modal-footer">
-        ${isEdit ? '<button type="button" id="btnDeleteGroup" class="danger-btn">解散该群</button>' : '<span></span>'}
+        ${isEdit && group.id !== 'group-all' ? '<button type="button" id="btnDeleteGroup" class="danger-btn">解散该群</button>' : '<span></span>'}
         <div class="modal-footer-right">
           <button type="button" id="btnCancelModal" class="ghost-btn">取消</button>
           <button type="button" id="btnConfirmGroup" class="primary-btn">${isEdit ? '保存群设置' : '立即建群'}</button>
@@ -211,7 +211,7 @@
             <input id="inpWsDir" class="form-input" style="flex:1" type="text" value="${escapeHtml(currentDir)}" placeholder="选择或输入本地项目文件夹路径" />
             <button type="button" id="btnBrowseWsDir" class="ghost-btn ${hasNativePicker ? '' : 'hidden'}">浏览文件夹...</button>
           </div>
-          <div class="form-hint">目录守卫已启用：AI 的临时目录会被重定向到目录内 .tmp，尝试写入工作区之外的路径会被拦截提醒。</div>
+          <div class="form-hint">已启用目录引导与启发式权限提醒（非系统沙箱）：AI 的临时目录会被重定向到目录内 .tmp，ACP 写操作申请越界时会按守卫模式提醒或拦截。</div>
         </div>
         <div class="form-field" style="padding-top:10px;border-top:1px solid var(--border-line)">
           <label class="form-label" for="inpUnifiedRoot">统一 AI 根目录（可选，一键分配各 AI 子文件夹）</label>

@@ -2,10 +2,11 @@
 
 const http = require('http');
 const fs = require('fs');
-const { spawn } = require('child_process');
+const { spawnSync } = require('child_process');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
+const { realpathSafe } = require('./workspace-guard');
 const { AgentsManager, USER_ICONS_DIR, RECOMMENDED_ROLE_PRESETS } = require('./agents-registry');
 const { EXTRACTED_ICONS_DIR } = require('./icon-extractor');
 const { fetchModels, fetchFaviconForUrl, API_PROVIDER_PRESETS } = require('./openai-runner');
@@ -40,16 +41,33 @@ const BASE_SECURITY_HEADERS = {
 };
 
 const APP_CSP =
-  "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+  "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+
+function resolveCurrentWindowsSid() {
+  try {
+    const res = spawnSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 4000,
+    });
+    if (res && res.status === 0 && res.stdout) {
+      const m = res.stdout.match(/S-1-5-[\d-]+/);
+      if (m) return `*${m[0]}`;
+    }
+  } catch (_e) {}
+  const user = os.userInfo().username;
+  const domain = process.env.USERDOMAIN || '';
+  return domain ? `${domain}\\${user}` : user;
+}
 
 function tightenDataDirAcl(dataDir) {
-  if (process.platform !== 'win32' || process.env.AI_HUB_SKIP_ACL === '1') return;
+  if (process.platform !== 'win32' || process.env.AI_HUB_SKIP_ACL === '1') {
+    return { ok: true, skipped: true };
+  }
   try {
     if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-    const user = os.userInfo().username;
-    const domain = process.env.USERDOMAIN || '';
-    const principal = domain ? `${domain}\\${user}` : user;
-    const p = spawn(
+    const principal = resolveCurrentWindowsSid();
+    const dirRes = spawnSync(
       'icacls.exe',
       [
         dataDir,
@@ -59,10 +77,47 @@ function tightenDataDirAcl(dataDir) {
         '*S-1-5-18:(OI)(CI)F',
         '*S-1-5-32-544:(OI)(CI)F',
       ],
-      { windowsHide: true, stdio: 'ignore' }
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
     );
-    p.on('error', () => {});
-  } catch (_e) {}
+    if (!dirRes || dirRes.status !== 0) {
+      const detail = ((dirRes && (dirRes.stderr || dirRes.stdout)) || (dirRes && dirRes.error && dirRes.error.message) || `exit ${dirRes && dirRes.status}`).trim();
+      console.error('[security] tightenDataDirAcl failed on dir:', detail);
+      return { ok: false, error: detail };
+    }
+    const sensitiveFiles = [
+      'external-api.json',
+      'agents-config.json',
+      'hub-state.json',
+      'session-store.json',
+      'usage-ledger.json',
+    ];
+    for (const name of sensitiveFiles) {
+      const filePath = path.join(dataDir, name);
+      if (!fs.existsSync(filePath)) continue;
+      const fRes = spawnSync(
+        'icacls.exe',
+        [
+          filePath,
+          '/inheritance:r',
+          '/grant:r',
+          `${principal}:F`,
+          '*S-1-5-18:F',
+          '*S-1-5-32-544:F',
+        ],
+        { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+      );
+      if (!fRes || fRes.status !== 0) {
+        const detail = ((fRes && (fRes.stderr || fRes.stdout)) || `exit ${fRes && fRes.status}`).trim();
+        console.error(`[security] tightenDataDirAcl failed on ${name}:`, detail);
+        return { ok: false, error: `${name}: ${detail}` };
+      }
+    }
+    return { ok: true, principal };
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    console.error('[security] tightenDataDirAcl error:', msg);
+    return { ok: false, error: msg };
+  }
 }
 
 function sendJson(res, code, obj) {
@@ -75,20 +130,29 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 
-function readJsonBody(req, maxBytes = 32 * 1024 * 1024) {
+function readJsonBody(req, maxBytes = 24 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
+    let totalBytes = 0;
     let exceeded = false;
     req.on('data', (chunk) => {
       if (exceeded) return;
-      raw += chunk.toString('utf8');
-      if (raw.length > maxBytes) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
         exceeded = true;
+        chunks.length = 0;
+        try {
+          req.destroy();
+        } catch (_e) {}
         reject(new Error('文件或图片体积过大，请控制在 20 MB 以内'));
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
       if (exceeded) return;
+      const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) return resolve({});
       try {
         resolve(JSON.parse(raw));
@@ -96,11 +160,15 @@ function readJsonBody(req, maxBytes = 32 * 1024 * 1024) {
         reject(new Error('无效的 JSON'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (!exceeded) reject(err);
+    });
   });
 }
 
 function createHubServer() {
+  const dataDir = process.env.AI_HUB_DATA_DIR || path.join(__dirname, '..', 'data');
+  tightenDataDirAcl(dataDir);
   const agentsManager = new AgentsManager();
   // Silently warm up full async local scan in background so Settings opens instantly
   setTimeout(() => {
@@ -108,8 +176,6 @@ function createHubServer() {
   }, 1200);
   const enabledAgents = agentsManager.getEnabledAgents();
   const store = new HubStore(enabledAgents);
-  const dataDir = process.env.AI_HUB_DATA_DIR || path.join(__dirname, '..', 'data');
-  tightenDataDirAcl(dataDir);
   const browserRegistry = new BrowserRegistry(dataDir);
   const usageLedger = new UsageLedger(dataDir);
   const sessionStore = new SessionStore(dataDir);
@@ -213,15 +279,7 @@ function createHubServer() {
       headers['Content-Security-Policy'] = 'sandbox';
     } else if (ext === '.html') {
       headers['Content-Security-Policy'] = APP_CSP;
-    }
-    if (ext === '.html' && opts.injectUiToken && process.env.AI_HUB_DESKTOP_MODE !== '1') {
-      const html = fs.readFileSync(safePath, 'utf8');
-      const metaTag = `<meta name="hub-ui-token" content="${uiToken}" />`;
-      const injected = html.includes('</head>') ? html.replace('</head>', `  ${metaTag}\n</head>`) : html;
       headers['Cache-Control'] = 'no-store';
-      res.writeHead(200, headers);
-      res.end(injected);
-      return;
     }
     res.writeHead(200, headers);
     fs.createReadStream(safePath).pipe(res);
@@ -601,16 +659,20 @@ function createHubServer() {
       }
 
       if (req.method === 'GET' && pathname === '/api/workspace-image') {
+        const secFetch = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+        if (secFetch === 'cross-site') {
+          return sendJson(res, 403, { error: '禁止跨站读取工作区图片' });
+        }
         const convId = urlObj.searchParams.get('convId') || '';
         const relFile = urlObj.searchParams.get('file') || '';
         const conv = store.getConversation(convId);
-        const baseDir = path.resolve((conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir);
-        const rootDir = path.resolve(store.state.unifiedRootDir || baseDir);
-        const candidate = path.resolve(baseDir, relFile);
+        const baseDir = realpathSafe((conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir);
+        const rootDir = realpathSafe(store.state.unifiedRootDir || baseDir);
+        const candidate = realpathSafe(path.resolve(baseDir, relFile));
         const allowed = isPathWithin(candidate, baseDir) || isPathWithin(candidate, rootDir);
         const ext = path.extname(candidate).toLowerCase();
         if (!allowed || !['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext) || !fs.existsSync(candidate)) {
-          res.writeHead(404);
+          res.writeHead(404, BASE_SECURITY_HEADERS);
           res.end('Not found');
           return;
         }
@@ -850,7 +912,7 @@ function createHubServer() {
 
       if (req.method === 'GET') {
         const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-        return serveSafeFile(res, PUBLIC_DIR, rel, { injectUiToken: rel === 'index.html' });
+        return serveSafeFile(res, PUBLIC_DIR, rel);
       }
 
       sendJson(res, 404, { error: '未知接口' });
@@ -916,8 +978,8 @@ function startHubServer(port = Number(process.env.AI_HUB_PORT) || 17880, host = 
 
 if (require.main === module) {
   startHubServer()
-    .then(({ url, dispose }) => {
-      console.log(`AI 工作群服务已启动: ${url}`);
+    .then(({ url, uiToken, dispose }) => {
+      console.log(`AI 工作群服务已启动（含会话令牌，请通过以下完整链接访问）: ${url}/?uiToken=${uiToken}`);
       process.on('SIGINT', () => {
         dispose();
         process.exit(0);
@@ -933,4 +995,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { createHubServer, startHubServer };
+module.exports = { createHubServer, startHubServer, tightenDataDirAcl, APP_CSP };

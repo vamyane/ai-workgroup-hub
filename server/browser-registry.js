@@ -216,14 +216,16 @@ class BrowserRegistry {
   }
 
   getProfileDir(browser) {
-    // Reuse existing gemini-web-profile for the system default browser so existing logins stay intact!
+    const id = (browser && browser.id) || 'default';
+    const isolatedDir = path.join(this.dataDir, 'web-profiles', id);
+    if (fs.existsSync(isolatedDir)) return isolatedDir;
+    // Preserve existing gemini-web-profile only for the default browser if no isolated profile exists yet
     const legacyDir = path.join(this.dataDir, 'gemini-web-profile');
     if (browser && browser.isDefault && fs.existsSync(legacyDir)) {
       return legacyDir;
     }
-    const dir = path.join(this.dataDir, 'web-profiles', (browser && browser.id) || 'default');
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    return dir;
+    fs.mkdirSync(isolatedDir, { recursive: true });
+    return isolatedDir;
   }
 
   async isRealBrowserPort(port) {
@@ -355,18 +357,9 @@ class BrowserRegistry {
       return null;
     };
 
-    // 1. Check dedicated port of the resolved browser first
+    // Only connect to the resolved browser's dedicated CDP port (never hijack unrelated debug browsers)
     let found = await tryFindOnPort(browser.port, true);
     if (found) return found;
-
-    // 2. If user left default browser selector on 'auto', reuse any active CDP browser port
-    if (this.settings.defaultBrowserId === 'auto' && !(this.settings.overrides[agentId]?.browserId > '')) {
-      for (const p of [9229, 9333, 9222, 9230, 9231]) {
-        if (p === browser.port) continue;
-        found = await tryFindOnPort(p, true);
-        if (found) return found;
-      }
-    }
 
     // 3. Launch the selected browser with its own profile and requested window mode
     const profileDir = this.getProfileDir(browser);

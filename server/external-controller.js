@@ -142,7 +142,9 @@ class ExternalController {
         const backup = `${this.configPath}.corrupt-${Date.now()}`;
         try {
           fs.copyFileSync(this.configPath, backup);
-        } catch (_e) {}
+        } catch (err) {
+      console.error('[external-api] 保存配置失败:', err && err.message ? err.message : err);
+    }
       }
     } catch (err) {
       console.error('[external-api] 配置文件损坏，已备份:', err && err.message ? err.message : err);
@@ -150,7 +152,9 @@ class ExternalController {
         if (fs.existsSync(this.configPath)) {
           fs.copyFileSync(this.configPath, `${this.configPath}.corrupt-${Date.now()}`);
         }
-      } catch (_e) {}
+      } catch (err) {
+      console.error('[external-api] 保存配置失败:', err && err.message ? err.message : err);
+    }
     }
     const initial = {
       version: 2,
@@ -172,7 +176,9 @@ class ExternalController {
       const tmp = `${this.configPath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(persisted, null, 2), 'utf8');
       fs.renameSync(tmp, this.configPath);
-    } catch (_e) {}
+    } catch (err) {
+      console.error('[external-api] 保存配置失败:', err && err.message ? err.message : err);
+    }
   }
 
   setHubUrl(url) {
@@ -496,7 +502,7 @@ class ExternalController {
           result: {
             protocolVersion: (params && params.protocolVersion) || '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: 'ai-workgroup-hub', version: '2.7.0' },
+            serverInfo: { name: 'ai-workgroup-hub', version: '2.7.1' },
           },
         });
       }

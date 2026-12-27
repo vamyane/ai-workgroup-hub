@@ -184,7 +184,6 @@ class AcpSessionWorker {
     this.resumedFromDisk = false;
     this._bootGen = 0;
     this._inToolCall = false;
-    this._cancelTimer = null;
   }
 
   get hasPriorContext() {
@@ -198,7 +197,7 @@ class AcpSessionWorker {
 
   async ensureReady() {
     this._touchIdle();
-    if (this.proc && this.sessionId && this.readyPromise) {
+    if (this.readyPromise) {
       return this.readyPromise;
     }
     this.readyPromise = this._boot();
@@ -263,153 +262,180 @@ class AcpSessionWorker {
       handleProcFailure(`${this.agent.name} 本地进程已退出 (code ${code})`);
     });
 
-    const initRes = await this._rpc(
-      'initialize',
-      {
-        protocolVersion: 1,
-        clientCapabilities: {},
-        clientInfo: { name: 'AIChatHub', version: '1.2.0' },
-      },
-      35000
-    );
+    try {
+      const initRes = await this._rpc(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: 'AIChatHub', version: '1.2.0' },
+        },
+        35000
+      );
 
-    const supportsLoad = Boolean(
-      initRes &&
-        initRes.agentCapabilities &&
-        (initRes.agentCapabilities.loadSession || initRes.agentCapabilities.load_session)
-    );
+      const supportsLoad = Boolean(
+        initRes &&
+          initRes.agentCapabilities &&
+          (initRes.agentCapabilities.loadSession || initRes.agentCapabilities.load_session)
+      );
 
-    let mcpServers = [];
-    if (this.isGroup && this.mcpBridge && this.mcpBridge.hubUrl && this.mcpBridge.mcpToken) {
-      const mcpScript = path.join(__dirname, 'group-mcp-server.js');
-      if (fs.existsSync(mcpScript)) {
-        const sysNode = resolveNodeExe();
-        // Portable fallback: if user's machine doesn't have Node.js installed, reuse bundled Electron binary as Node
-        const hasRealNode = Boolean(sysNode && fs.existsSync(sysNode) && /node(\.exe)?$/i.test(path.basename(sysNode)));
-        const mcpCommand = hasRealNode ? sysNode : process.execPath;
-      const mcpTokenForAgent =
-        this.mcpBridge && typeof this.mcpBridge.signToken === 'function'
-          ? this.mcpBridge.signToken(this.convId, this.agent.id)
-          : this.mcpBridge && this.mcpBridge.mcpToken;
-      const mcpEnv = [
-          { name: 'AI_HUB_URL', value: this.mcpBridge.hubUrl },
-          { name: 'AI_HUB_CONV_ID', value: this.convId },
-          { name: 'AI_HUB_AGENT_ID', value: this.agent.id },
-          { name: 'AI_HUB_AGENT_NAME', value: this.agent.name },
-          { name: 'AI_HUB_MCP_TOKEN', value: mcpTokenForAgent || '' },
-          { name: 'NO_PROXY', value: '127.0.0.1,localhost' },
-          { name: 'no_proxy', value: '127.0.0.1,localhost' },
-        ];
-        if (!hasRealNode) {
-          mcpEnv.push({ name: 'ELECTRON_RUN_AS_NODE', value: '1' });
+      let mcpServers = [];
+      if (this.isGroup && this.mcpBridge && this.mcpBridge.hubUrl && this.mcpBridge.mcpToken) {
+        const mcpScript = path.join(__dirname, 'group-mcp-server.js');
+        if (fs.existsSync(mcpScript)) {
+          const sysNode = resolveNodeExe();
+          // Portable fallback: if user's machine doesn't have Node.js installed, reuse bundled Electron binary as Node
+          const hasRealNode = Boolean(sysNode && fs.existsSync(sysNode) && /node(\.exe)?$/i.test(path.basename(sysNode)));
+          const mcpCommand = hasRealNode ? sysNode : process.execPath;
+        const mcpTokenForAgent =
+          this.mcpBridge && typeof this.mcpBridge.signToken === 'function'
+            ? this.mcpBridge.signToken(this.convId, this.agent.id)
+            : this.mcpBridge && this.mcpBridge.mcpToken;
+        const mcpEnv = [
+            { name: 'AI_HUB_URL', value: this.mcpBridge.hubUrl },
+            { name: 'AI_HUB_CONV_ID', value: this.convId },
+            { name: 'AI_HUB_AGENT_ID', value: this.agent.id },
+            { name: 'AI_HUB_AGENT_NAME', value: this.agent.name },
+            { name: 'AI_HUB_MCP_TOKEN', value: mcpTokenForAgent || '' },
+            { name: 'NO_PROXY', value: '127.0.0.1,localhost' },
+            { name: 'no_proxy', value: '127.0.0.1,localhost' },
+          ];
+          if (!hasRealNode) {
+            mcpEnv.push({ name: 'ELECTRON_RUN_AS_NODE', value: '1' });
+          }
+          mcpServers = [
+            {
+              name: 'workgroup-chat',
+              command: mcpCommand,
+              args: [mcpScript],
+              env: mcpEnv,
+            },
+          ];
         }
-        mcpServers = [
-          {
-            name: 'workgroup-chat',
-            command: mcpCommand,
-            args: [mcpScript],
-            env: mcpEnv,
-          },
-        ];
       }
-    }
 
-    let sessionRes = null;
-    this.resumedFromDisk = false;
+      let sessionRes = null;
+      this.resumedFromDisk = false;
 
-    if (supportsLoad && this.savedSessionId) {
-      try {
-        sessionRes = await this._rpc(
-          'session/load',
-          {
-            sessionId: this.savedSessionId,
-            cwd: this.cwd,
-            mcpServers,
-          },
-          35000
-        );
-        // Some ACP runtimes (e.g. WorkBuddy) omit sessionId in session/load response
-        this.sessionId = (sessionRes && sessionRes.sessionId) || this.savedSessionId;
-        this.resumedFromDisk = true;
-      } catch (_loadErr) {
-        // Session may have expired or runtime doesn't persist empty sessions (e.g. Doubao -32002)
-        this.savedSessionId = '';
-        this.sessionId = null;
-        this.resumedFromDisk = false;
-        sessionRes = null;
+      if (supportsLoad && this.savedSessionId) {
+        try {
+          sessionRes = await this._rpc(
+            'session/load',
+            {
+              sessionId: this.savedSessionId,
+              cwd: this.cwd,
+              mcpServers,
+            },
+            35000
+          );
+          // Some ACP runtimes (e.g. WorkBuddy) omit sessionId in session/load response
+          this.sessionId = (sessionRes && sessionRes.sessionId) || this.savedSessionId;
+          this.resumedFromDisk = true;
+        } catch (_loadErr) {
+          // Session may have expired or runtime doesn't persist empty sessions (e.g. Doubao -32002)
+          this.savedSessionId = '';
+          this.sessionId = null;
+          this.resumedFromDisk = false;
+          sessionRes = null;
+        }
       }
-    }
 
-    if (!this.sessionId) {
-      try {
-        sessionRes = await this._rpc(
-          'session/new',
-          {
-            cwd: this.cwd,
-            mcpServers,
-          },
-          35000
-        );
-      } catch (err) {
-        // Graceful fallback if an ACP runtime rejects custom mcpServers
-        if (mcpServers.length > 0) {
+      if (!this.sessionId) {
+        try {
           sessionRes = await this._rpc(
             'session/new',
             {
               cwd: this.cwd,
-              mcpServers: [],
+              mcpServers,
             },
             35000
           );
-        } else {
-          throw err;
+        } catch (err) {
+          // Graceful fallback if an ACP runtime rejects custom mcpServers
+          if (mcpServers.length > 0) {
+            sessionRes = await this._rpc(
+              'session/new',
+              {
+                cwd: this.cwd,
+                mcpServers: [],
+              },
+              35000
+            );
+          } else {
+            throw err;
+          }
+        }
+        this.sessionId = sessionRes && sessionRes.sessionId;
+        this.resumedFromDisk = false;
+      }
+
+      if (!this.sessionId) {
+        throw new Error(`${this.agent.name} 未返回有效的 ACP sessionId`);
+      }
+
+      const parsed = parseCapabilities(sessionRes);
+      if (this.resumedFromDisk && parsed.models.length === 0 && this.cachedCapabilities) {
+        this.capabilities = {
+          ...this.cachedCapabilities,
+          ...parsed,
+          modelConfigId: parsed.modelConfigId || this.cachedCapabilities.modelConfigId || null,
+          models: parsed.models.length > 0 ? parsed.models : this.cachedCapabilities.models || [],
+          currentModel: parsed.currentModel || this.cachedCapabilities.currentModel || '',
+          effortConfigId: parsed.effortConfigId || this.cachedCapabilities.effortConfigId || null,
+          efforts: parsed.efforts.length > 0 ? parsed.efforts : this.cachedCapabilities.efforts || [],
+          currentEffort: parsed.currentEffort || this.cachedCapabilities.currentEffort || '',
+          contextConfigId: parsed.contextConfigId || this.cachedCapabilities.contextConfigId || null,
+          contextOptions:
+            parsed.contextOptions.length > 0 ? parsed.contextOptions : this.cachedCapabilities.contextOptions || [],
+          maxContextValue: parsed.maxContextValue || this.cachedCapabilities.maxContextValue || '',
+          currentContext: parsed.currentContext || this.cachedCapabilities.currentContext || '',
+        };
+      } else {
+        this.capabilities = parsed;
+      }
+
+      this.savedSessionId = this.sessionId;
+      if (typeof this.onSessionReady === 'function') {
+        try {
+          this.onSessionReady(this.sessionId, this.resumedFromDisk);
+        } catch (_e) {}
+      }
+
+      // Apply configured default model & reasoning effort only when different from current
+      if (this.agent.defaultModel && this.agent.defaultModel !== this.capabilities.currentModel) {
+        await this.applyOption('model', this.agent.defaultModel);
+      }
+      if (this.agent.defaultEffort && this.agent.defaultEffort !== this.capabilities.currentEffort) {
+        await this.applyOption('effort', this.agent.defaultEffort);
+      }
+      // Automatically lock context window to maximum supported size (e.g., WorkBuddy 960K)
+      await this._applyMaxContext();
+    } catch (bootErr) {
+      if (myGen === this._bootGen) {
+        const dyingProc = this.proc;
+        this._bootGen += 1;
+        this.proc = null;
+        this.sessionId = null;
+        this.readyPromise = null;
+        this._inToolCall = false;
+        const pendingList = [...this.pending.values()];
+        this.pending.clear();
+        for (const p of pendingList) {
+          try { p.reject(bootErr); } catch (_e) {}
+        }
+        if (dyingProc) {
+          const pid = dyingProc.pid;
+          try {
+            dyingProc.kill();
+            if (process.platform === 'win32' && pid) {
+              const k = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+              k.on('error', () => {});
+            }
+          } catch (_e) {}
         }
       }
-      this.sessionId = sessionRes && sessionRes.sessionId;
-      this.resumedFromDisk = false;
+      throw bootErr;
     }
-
-    if (!this.sessionId) {
-      throw new Error(`${this.agent.name} 未返回有效的 ACP sessionId`);
-    }
-
-    const parsed = parseCapabilities(sessionRes);
-    if (this.resumedFromDisk && parsed.models.length === 0 && this.cachedCapabilities) {
-      this.capabilities = {
-        ...this.cachedCapabilities,
-        ...parsed,
-        modelConfigId: parsed.modelConfigId || this.cachedCapabilities.modelConfigId || null,
-        models: parsed.models.length > 0 ? parsed.models : this.cachedCapabilities.models || [],
-        currentModel: parsed.currentModel || this.cachedCapabilities.currentModel || '',
-        effortConfigId: parsed.effortConfigId || this.cachedCapabilities.effortConfigId || null,
-        efforts: parsed.efforts.length > 0 ? parsed.efforts : this.cachedCapabilities.efforts || [],
-        currentEffort: parsed.currentEffort || this.cachedCapabilities.currentEffort || '',
-        contextConfigId: parsed.contextConfigId || this.cachedCapabilities.contextConfigId || null,
-        contextOptions:
-          parsed.contextOptions.length > 0 ? parsed.contextOptions : this.cachedCapabilities.contextOptions || [],
-        maxContextValue: parsed.maxContextValue || this.cachedCapabilities.maxContextValue || '',
-        currentContext: parsed.currentContext || this.cachedCapabilities.currentContext || '',
-      };
-    } else {
-      this.capabilities = parsed;
-    }
-
-    this.savedSessionId = this.sessionId;
-    if (typeof this.onSessionReady === 'function') {
-      try {
-        this.onSessionReady(this.sessionId, this.resumedFromDisk);
-      } catch (_e) {}
-    }
-
-    // Apply configured default model & reasoning effort only when different from current
-    if (this.agent.defaultModel && this.agent.defaultModel !== this.capabilities.currentModel) {
-      await this.applyOption('model', this.agent.defaultModel);
-    }
-    if (this.agent.defaultEffort && this.agent.defaultEffort !== this.capabilities.currentEffort) {
-      await this.applyOption('effort', this.agent.defaultEffort);
-    }
-    // Automatically lock context window to maximum supported size (e.g., WorkBuddy 960K)
-    await this._applyMaxContext();
   }
 
   async _applyMaxContext() {
@@ -560,17 +586,17 @@ class AcpSessionWorker {
 
       // 2. Streaming notifications
       if (msg.method === 'session/update' && msg.params && msg.params.update && this.activeTurn) {
-        if (this.activeTurn.touch) this.activeTurn.touch();
         const u = msg.params.update;
+        // Update _inToolCall BEFORE calling touch() so the very first tool_call gets the 12-min tool grace
         if (u.sessionUpdate === 'agent_message_chunk' && u.content && typeof u.content.text === 'string') {
           this._inToolCall = false;
+        } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+          this._inToolCall = !(u.status === 'completed' || u.status === 'failed');
+        }
+        if (this.activeTurn.touch) this.activeTurn.touch();
+        if (u.sessionUpdate === 'agent_message_chunk' && u.content && typeof u.content.text === 'string') {
           this.activeTurn.onChunk(u.content.text);
         } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
-          if (u.status === 'completed' || u.status === 'failed') {
-            this._inToolCall = false;
-          } else {
-            this._inToolCall = true;
-          }
           if (u.title && this.activeTurn.onTool) {
             this.activeTurn.onTool(String(u.title));
           }
@@ -627,26 +653,55 @@ class AcpSessionWorker {
         settled = true;
         clearTimers();
         const errMsg = formatFriendlyAgentError(this.agent, `${this.agent.name} 响应超时 (${reason})`, this.stderrBuf);
+        const err = new Error(errMsg);
+        // Detach the timed-out process immediately so a follow-up turn spawns cleanly and is never killed by a stale timer
+        const oldProc = this.proc;
+        const oldSid = this.sessionId;
+        const pendingList = [...this.pending.values()];
+        this.pending.clear();
+        this.activeTurn = null;
+        this._inToolCall = false;
+        this.proc = null;
+        this.sessionId = null;
+        this.readyPromise = null;
+        this.turnCount = 0;
+        this.resumedFromDisk = false;
+        this._bootGen += 1;
+
         try {
-          if (this.proc && this.proc.stdin && this.proc.stdin.writable && this.sessionId) {
-            this.proc.stdin.write(
+          if (oldProc && oldProc.stdin && oldProc.stdin.writable && oldSid) {
+            oldProc.stdin.write(
               JSON.stringify({
                 jsonrpc: '2.0',
                 method: 'session/cancel',
-                params: { sessionId: this.sessionId },
+                params: { sessionId: oldSid },
               }) + '\n'
             );
           }
         } catch (_e) {}
-        if (this._cancelTimer) clearTimeout(this._cancelTimer);
-        this._cancelTimer = setTimeout(() => {
-          this._cancelTimer = null;
-          this.dispose(errMsg);
-          reject(new Error(errMsg));
-        }, 3000);
-        if (this._cancelTimer && typeof this._cancelTimer.unref === 'function') {
-          this._cancelTimer.unref();
+
+        if (oldProc) {
+          const killOldProc = () => {
+            try {
+              const pid = oldProc.pid;
+              oldProc.kill();
+              if (process.platform === 'win32' && pid) {
+                const k = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+                k.on('error', () => {});
+              }
+            } catch (_e) {}
+          };
+          const killTimer = setTimeout(killOldProc, 3000);
+          if (killTimer && typeof killTimer.unref === 'function') killTimer.unref();
+          if (typeof oldProc.once === 'function') {
+            oldProc.once('exit', () => clearTimeout(killTimer));
+          }
         }
+
+        for (const p of pendingList) {
+          try { p.reject(err); } catch (_e) {}
+        }
+        reject(err);
       };
 
       const touch = () => {
@@ -711,10 +766,6 @@ class AcpSessionWorker {
   dispose(reason = '任务已停止或连接已关闭') {
     const turn = this.activeTurn;
     this.activeTurn = null;
-    if (this._cancelTimer) {
-      clearTimeout(this._cancelTimer);
-      this._cancelTimer = null;
-    }
     if (turn && turn.clearTimers) {
       turn.clearTimers();
     }
@@ -796,14 +847,8 @@ class RunnerPool {
       }
     }
     const health = {};
-    for (const [id, ag] of this.agentsMap.entries()) {
-      if (this.agentHealth.has(id)) {
-        health[id] = this.agentHealth.get(id);
-      } else if (ag.mode === 'openai-compat' || ag.mode === 'dsh-headless') {
-        health[id] = 'ready';
-      } else {
-        health[id] = 'ready';
-      }
+    for (const [id] of this.agentsMap.entries()) {
+      health[id] = this.agentHealth.has(id) ? this.agentHealth.get(id) : 'unchecked';
     }
     return { activeAgents: active, health };
   }

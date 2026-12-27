@@ -84,7 +84,7 @@ function buildIsolatedEnv(baseEnv, rootDir) {
 const WIN_PATH_RE = /(?:\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:[\\/][^\\/:*?"<>|\r\n'"]+)*|[A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n'"]+(?:[\\/]|$))+)/g;
 const WRITE_HINT_RE = /\b(write|edit|delete|remove|unlink|mkdir|rmdir|move|rename|copy|create|save|patch|replace)\b|写入|删除|修改|移动|覆盖/i;
 const DESTRUCTIVE_CMD_RE = /\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|rm\s+-[a-z]*r|remove-item|del\s+(?:\/[a-z]\s+)*|erase\s+(?:\/[a-z]\s+)*|rmdir\s+\/s|rd\s+\/s|format\s+[a-z]:|reg\s+delete|unlink\b)/i;
-const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s|xcopy\b|robocopy\b|certutil\b|reg\s+add|curl\s+.*(?:-o|--output)\b|python\d*\s+-c\b|node\s+-e\b)|(?:^|\s)>{1,2}\s*(?!&|nul\b|\/dev\/null\b)\S+/i;
+const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s|xcopy\b|robocopy\b|certutil\b|reg\s+add|curl\s+.*(?:-o|--output)\b)\b|\b(?:node|python3?|py|powershell|pwsh|cmd(?:\.exe)?|bash|sh|wscript|cscript)\b(?!\s+(?:-v|--version|--help|-h)\b)|(?:^|\s)>{1,2}\s*(?!&|nul\b|\/dev\/null\b)\S+/i;
 const READ_ONLY_KIND_RE = /^(read|search|list|find|fetch|think|grep|glob|view)$/i;
 const READ_ONLY_TITLE_RE = /\b(read|view|list|search|find|grep|glob|stat|inspect|show|get|fetch|cat|dir)\b|读取|查看|搜索|查找|浏览|列出/i;
 
@@ -100,11 +100,14 @@ function extractCandidatePaths(obj, out = []) {
   if (!obj) return out;
   if (typeof obj === 'string') {
     const expanded = expandEnvVars(obj).replace(/^\\\\\?\\/, '');
-    const matches = expanded.match(WIN_PATH_RE);
-    if (matches) {
-      for (const m of matches) {
-        const cleaned = m.replace(/[.,;)\]}>]+$/, '').trim();
-        if (cleaned.length >= 4 && !out.includes(cleaned)) out.push(cleaned);
+    const unescaped = expanded.replace(/\\"/g, '"').replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+    for (const sample of [expanded, unescaped]) {
+      const matches = sample.match(WIN_PATH_RE);
+      if (matches) {
+        for (const m of matches) {
+          const cleaned = m.replace(/[.,;)\]}>]+$/, '').trim();
+          if (cleaned.length >= 4 && !out.includes(cleaned)) out.push(cleaned);
+        }
       }
     }
     return out;
@@ -267,6 +270,7 @@ function diffSnapshots(before, after, limit = 6) {
 
 module.exports = {
   isInsideRoot,
+  realpathSafe,
   resolveRootBoundary,
   buildIsolatedEnv,
   classifyShellCommand,

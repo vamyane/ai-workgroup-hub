@@ -3,7 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
-const { spawn, execFileSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const { enableTabDownloadDir, snapshotImageSrcs, captureResponseImages } = require('./web-media-saver');
 const { BrowserRegistry } = require('./browser-registry');
 
@@ -118,6 +118,7 @@ if ($progId) {
 }
 
 let geminiQueue = Promise.resolve();
+let geminiTurnInFlight = false;
 function withGeminiLock(fn) {
   const next = geminiQueue.then(() => fn(), () => fn());
   geminiQueue = next.catch(() => {});
@@ -324,6 +325,26 @@ async function switchGeminiModeAndModel(cdp, evalJs, webMode, modelName, thinkin
  * Filters out locked models (e.g., Carbon with lock icon on Pro accounts).
  */
 async function probeGeminiWebCapabilities(opts = {}) {
+  if (geminiTurnInFlight) {
+    return {
+      models: [{ id: '', name: '跟随网页当前模型' }],
+      webModes: [
+        { id: 'chat', name: '对话' },
+        { id: 'task', name: '任务' },
+      ],
+      currentWebMode: 'chat',
+      efforts: [
+        { id: 'low', name: '低（快速）' },
+        { id: 'medium', name: '中（适中）' },
+        { id: 'high', name: '高（详尽）' },
+      ],
+      currentModel: '',
+      currentEffort: 'medium',
+      mode: 'gemini-web',
+      liveDetected: false,
+      note: 'Gemini 正在生成回复中，暂不探测页面菜单',
+    };
+  }
   return withGeminiLock(() => _probeGeminiWebCapabilitiesInner(opts));
 }
 
@@ -557,7 +578,14 @@ async function _probeGeminiWebCapabilitiesInner({ browserRegistry, dataDir } = {
 }
 
 async function runGeminiWebTurn(opts) {
-  return withGeminiLock(() => _runGeminiWebTurnInner(opts));
+  return withGeminiLock(async () => {
+    geminiTurnInFlight = true;
+    try {
+      return await _runGeminiWebTurnInner(opts);
+    } finally {
+      geminiTurnInFlight = false;
+    }
+  });
 }
 
 async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, model, thinkingLevel, attachments, promptText, onChunk, onTool, signal }) {
@@ -899,7 +927,7 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       try {
         poll = await evalJs(`(() => {
         const nodes = document.querySelectorAll('model-response .markdown, model-response message-content, message-content .markdown, model-response .model-response-text, .response-content, response-container .markdown, [data-test-id*="response"]');
-        const stopBtn = document.querySelector('mat-icon[fonticon="stop"], button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button, mat-progress-spinner, [aria-label*="Generating" i], [aria-label*="正在生成"]');
+        const stopBtn = document.querySelector('mat-icon[fonticon="stop"], button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button, [aria-label*="Generating" i], [aria-label*="正在生成"]');
         const count = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content, response-container').length;
         const last = nodes.length ? nodes[nodes.length - 1] : null;
         return {
@@ -930,7 +958,7 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
         } else {
           stableTicks += 1;
         }
-        if (!poll.generating && stableTicks >= 3) {
+        if (!poll.generating && stableTicks >= 5) {
           const savedImages = await captureResponseImages(cdp, {
             containerSelector: 'model-response',
             saveDir: mediaSaveDir,
@@ -948,10 +976,17 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       }
     }
 
-    if (lastText) {
-      return { text: lastText };
-    }
-    throw new Error('等待 Gemini 网页回复超时，请查看独立 Gemini 窗口确认是否遇到人机验证或网络波动。');
+    try {
+      await evalJs(`(() => {
+        const btn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button');
+        if (btn) btn.click();
+      })()`, true, false, false);
+    } catch (_e) {}
+    throw new Error(
+      lastText
+        ? '等待 Gemini 网页回复超时（已生成部分内容，请检查独立窗口是否中断）。'
+        : '等待 Gemini 网页回复超时，请查看独立 Gemini 窗口确认是否遇到人机验证或网络波动。'
+    );
   } finally {
     cdp.close();
   }
