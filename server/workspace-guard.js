@@ -22,7 +22,7 @@ function isInsideRoot(targetPath, rootDir) {
 }
 
 /**
- * 如果当前对话目录位于用户指定的统一 AI 根目录下（如 D:\AI\豆包 位于 D:\AI 下），
+ * 如果当前对话目录位于用户指定的统一 AI 根目录下（如 C:\AIWorkspace\AgentA 位于 C:\AIWorkspace 下），
  * 则将统一根目录作为可见边界，方便跨 AI 协作读取产物。
  */
 function resolveRootBoundary(convWorkspaceDir, unifiedRoot) {

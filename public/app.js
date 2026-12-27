@@ -1067,7 +1067,7 @@
     connectEvents();
     if (boot.onboardingDone === false && openOnboardingWizard) {
       openOnboardingWizard({
-        defaultRoot: boot.unifiedRootDir || boot.defaultWorkspace || 'D:\\AI',
+        defaultRoot: boot.unifiedRootDir || boot.defaultWorkspace || 'C:\\AIWorkspace',
         allowClose: false,
         onComplete: async () => {
           await refreshBootstrap();

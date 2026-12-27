@@ -84,7 +84,7 @@
           <div class="settings-card-title">默认工作目录</div>
           <p class="form-hint" style="margin-bottom:8px">本机 AI 会优先在这里保存生成的文件，每个成员自动分配独立子文件夹。网页版 AI 不受影响。</p>
           <div style="display:flex;gap:8px;align-items:center">
-            <input id="inpHubUnifiedRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(rootDir)}" placeholder="例如：D:\\AI" />
+            <input id="inpHubUnifiedRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(rootDir)}" placeholder="例如：C:\\AIWorkspace" />
             <button type="button" id="btnHubPickRoot" class="ghost-btn ${hasPicker ? '' : 'hidden'}">浏览...</button>
             <button type="button" id="btnHubSaveRoot" class="primary-btn">应用目录</button>
           </div>
@@ -177,7 +177,7 @@
     container.querySelector('#btnHubRunWizard').addEventListener('click', () => {
       if (window.OnboardingModal && window.OnboardingModal.openOnboardingWizard) {
         window.OnboardingModal.openOnboardingWizard({
-          defaultRoot: rootDir || 'D:\\AI',
+          defaultRoot: rootDir || 'C:\\AIWorkspace',
           allowClose: true,
           onComplete: async () => {
             if (opts.onChanged) await opts.onChanged();

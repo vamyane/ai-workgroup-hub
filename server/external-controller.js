@@ -219,8 +219,10 @@ class ExternalController {
     };
     const stdioConfigJson = JSON.stringify(stdioConfigObj, null, 2);
 
+    const memberNames = (this.agentsManager.getEnabledAgents() || []).map((a) => a.name).filter(Boolean);
+    const memberSummary = memberNames.length ? memberNames.join('、') : '各本机 AI 成员';
     const musePromptText = [
-      '你可以直接操控我电脑上的「AI 工作群」软件，给里面的所有本地 AI（反重力、豆包、Gemini、WorkBuddy、DeepSeek 等）派任务并收集结果。',
+      `你可以直接操控我电脑上的「AI 工作群」软件，给里面的所有本地 AI（${memberSummary}）派任务并收集结果。`,
       '',
       `本机接口地址：${base}`,
       `授权密钥（Bearer Token）：${this.config.token}`,

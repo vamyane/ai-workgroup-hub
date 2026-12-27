@@ -8,9 +8,9 @@
 
 ## 界面预览
 
-| 深色单聊与模型/思考切换 | 统一设置中心 |
-| :---: | :---: |
-| ![深色单聊界面](./docs/screenshots/dark-dm.png) | ![统一设置中心](./docs/screenshots/settings-hub.png) |
+| 深色单聊与模型/思考切换 | 统一设置中心 | 外部总控 / MCP |
+| :---: | :---: | :---: |
+| ![深色单聊界面](./docs/screenshots/dark-dm.png) | ![统一设置中心](./docs/screenshots/settings-hub.png) | ![外部总控 / MCP](./docs/screenshots/external-mcp.png) |
 
 ## 核心特性
 
@@ -21,7 +21,10 @@
 - **四通道统一接入**：支持 **ACP 双向流式**、**通用 CLI 单次命令**、**浏览器网页直连**、以及 **OpenAI 兼容 API / 本地量化模型**（Ollama、LM Studio 等）；API Key 通过系统 DPAPI (`safeStorage`) 加密保存在本机。
 - **自动扫描与原版图标提取**：首次启动自动探测本机已安装工具与本地模型服务，按需从 `.exe` / `.lnk` 提取原版图标，也支持自定义上传或抓取网站 Favicon。
 - **多浏览器与后台静默模式**：可全局或按单个网页版 AI 指定浏览器与窗口显示/隐藏；**隐藏模式下检测到未登录时会自动弹出登录窗口**，登录后即可继续静默运行。
-- **工作区目录守卫**：支持为全员分配统一根目录下的独立子文件夹；自动放行只读查询（`read / search / list / find`），拦截指向工作区外的写/改/删操作并给出明确提示。
+- **跨重启会话持久化**：支持 DSH `--session-id` 自动续接与失效自愈、ACP 客户端跨重启 `session/load` 恢复原会话、OpenAI 兼容 API / 本地模型多轮历史；中断当前任务仍保留记忆，「+ 新话题 / 清空聊天 / 切换目录」才新开上下文。
+- **可控多轮接力与一键唤醒**：定向派活支持并行/串行多轮自动接力（含 MCP 发言内 `@` 点名）与最大轮数保护；`@所有人` 齐答后自动在含 `@` 的回复下方提供「唤醒被 @ 成员接力」一键按钮；群聊首轮统一提示所有成员可用 `@成员名` 协作交接。
+- **产出导向目录守卫**：默认「引导模式」允许自由读取参考资料并引导产物落盘至工作区，仅拦截工作区外高危破坏操作；也可在设置中按需切换为「严格模式」。
+- **外部总控 / MCP 服务器**：内置仅限本机（`127.0.0.1`）+ Bearer Token 鉴权的 Streamable HTTP MCP（`/mcp`）、便携 Stdio MCP（`server/external-mcp-server.js`）与本机 REST API（`/api/ext/*`），可让支持 MCP 或本机命令行的外部桌面 AI（如 Muse 桌面端、Claude、Cursor 等）直接指挥群聊派活并回收结果。
 - **实用办公细节**：支持图片粘贴/拖拽上传（超大图自动轻量压缩）、话题分割线与 Markdown 导出、API/订阅分口径用量统计与每日预算上限、以及纯声明式 `.hubmod.json` 团队协作模板（零可执行代码，安全导入导出）。
 - **自动最大上下文**：对于在 ACP 中暴露 `context_window` 的客户端（如 WorkBuddy 等），建立会话和切换模型后自动选用最大可用上下文窗口。
 
@@ -76,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-win-exe.ps1 -OutDir "C:
 
 ```text
 ├── electron/          # Electron 主进程、标题栏、托盘、安全存储与系统对话框
-├── server/            # 本地 HTTP/SSE 服务、ACP 连接池、MCP 群聊服务、网页桥接与守卫
+├── server/            # 本地 HTTP/SSE 服务、ACP 连接池、会话持久化、内外 MCP 服务、网页桥接与守卫
 ├── public/            # 前端界面、深浅主题样式、设置中心与弹窗模块
 ├── assets/            # 应用图标
 ├── scripts/           # Windows 便携打包脚本

@@ -216,7 +216,7 @@
         <div class="form-field" style="padding-top:10px;border-top:1px solid var(--border-line)">
           <label class="form-label" for="inpUnifiedRoot">统一 AI 根目录（可选，一键分配各 AI 子文件夹）</label>
           <div style="display:flex;gap:8px">
-            <input id="inpUnifiedRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(unifiedRoot || currentDir)}" placeholder="例如：D:\\AI" />
+            <input id="inpUnifiedRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(unifiedRoot || currentDir)}" placeholder="例如：C:\\AIWorkspace" />
             <button type="button" id="btnApplyUnified" class="ghost-btn">一键分配子目录</button>
           </div>
           <div class="form-hint">点击后，所有群聊共享该根目录，每个 AI 单聊自动分配「根目录\\AI名称」子文件夹，既整洁又互通。</div>

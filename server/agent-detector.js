@@ -55,13 +55,27 @@ function resolveNodeExe() {
 }
 
 function findNpmGlobalRoot() {
-  const roots = [];
-  if (process.env.APPDATA) roots.push(path.join(process.env.APPDATA, 'npm', 'node_modules'));
-  for (const d of getWindowsRoots()) {
-    roots.push(path.join(d, 'ai-install', 'npm-global', 'node_modules'));
-    roots.push(path.join(d, 'npm-global', 'node_modules'));
+  const roots = new Set();
+  if (process.env.APPDATA) roots.add(path.join(process.env.APPDATA, 'npm', 'node_modules'));
+  const npmPrefix = process.env.NPM_CONFIG_PREFIX || process.env.npm_config_prefix || '';
+  if (npmPrefix) roots.add(path.join(npmPrefix, 'node_modules'));
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const clean = dir.trim();
+    if (!clean) continue;
+    roots.add(path.join(clean, 'node_modules'));
+    roots.add(path.join(clean, '..', 'node_modules'));
   }
-  return roots.filter((p) => fs.existsSync(p));
+  for (const d of getWindowsRoots()) {
+    roots.add(path.join(d, 'npm-global', 'node_modules'));
+  }
+  return [...roots].filter((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch (_e) {
+      return false;
+    }
+  });
 }
 
 function findNpmEntry(relSubpath) {

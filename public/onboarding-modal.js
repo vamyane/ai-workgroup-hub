@@ -95,7 +95,7 @@
         <div class="form-field" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-line)">
           <label class="form-label" for="inpOnbRoot">默认工作目录（仅本机 AI 读写文件时使用）</label>
           <div style="display:flex;gap:8px">
-            <input id="inpOnbRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(defaultRoot || 'D:\\AI')}" placeholder="例如：D:\\AI" />
+            <input id="inpOnbRoot" class="form-input" style="flex:1" type="text" value="${escapeHtml(defaultRoot || 'C:\\AIWorkspace')}" placeholder="例如：C:\\AIWorkspace" />
             <button type="button" id="btnOnbBrowse" class="ghost-btn ${hasNativePicker ? '' : 'hidden'}">浏览...</button>
           </div>
         </div>

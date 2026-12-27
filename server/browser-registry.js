@@ -108,7 +108,9 @@ function detectInstalledBrowsers() {
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const lad = process.env.LOCALAPPDATA || '';
 
-  pushIfExists('D:\\Doubao\\app\\Doubao.exe');
+  for (const d of ['C:\\', 'D:\\', 'E:\\']) {
+    pushIfExists(path.join(d, 'Doubao', 'app', 'Doubao.exe'));
+  }
   pushIfExists(path.join(lad, 'Doubao', 'Application', 'app', 'Doubao.exe'));
   pushIfExists(path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
   pushIfExists(path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
