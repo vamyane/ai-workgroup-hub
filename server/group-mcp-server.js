@@ -101,7 +101,7 @@ const TOOLS = [
   },
   {
     name: 'post_group_message',
-    description: '以你的身份直接在工作群里发送一条消息。若消息包含 @某成员名，会自动唤醒该成员在群里接力。',
+    description: '以你的身份直接在工作群里发送一条消息。在定向派活轮次中 @某成员名会自动唤醒对方接力；在 @所有人 齐答轮次中会在消息下方提供一键接力按钮供用户确认。',
     inputSchema: {
       type: 'object',
       properties: {

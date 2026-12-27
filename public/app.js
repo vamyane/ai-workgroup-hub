@@ -329,6 +329,48 @@
     els.btnSend.disabled = true;
   }
 
+  function extractRelayTargetsForBubble(conv, msg) {
+    if (!conv || conv.type !== 'group' || !msg || msg.role !== 'agent' || msg.status !== 'done' || !msg.text) {
+      return [];
+    }
+    const members = Array.isArray(conv.members) ? conv.members : [];
+    const candidates = [];
+    for (const id of members) {
+      if (id === msg.agentId) continue;
+      const ag = state.agentsMap.get(id);
+      if (!ag) continue;
+      for (const alias of [ag.name, ...(ag.aliases || [])]) {
+        if (alias) candidates.push({ id, name: ag.name, alias });
+      }
+    }
+    candidates.sort((a, b) => b.alias.length - a.alias.length);
+    const lower = msg.text.toLowerCase();
+    const hits = [];
+    for (const c of candidates) {
+      const idx = lower.indexOf(`@${c.alias.toLowerCase()}`);
+      if (idx !== -1) hits.push({ id: c.id, name: c.name, idx });
+    }
+    hits.sort((a, b) => a.idx - b.idx);
+    const found = [];
+    for (const h of hits) {
+      if (!found.some((x) => x.id === h.id)) found.push({ id: h.id, name: h.name });
+    }
+    if (found.length > 0) return found;
+    if (
+      msg.text.includes('@所有人') ||
+      msg.text.includes('@全体成员') ||
+      /(?:^|\s)@all(?=\s|$|[，。！？,.!?：:])/i.test(msg.text)
+    ) {
+      return members
+        .filter((id) => id !== msg.agentId)
+        .map((id) => {
+          const ag = state.agentsMap.get(id);
+          return { id, name: ag ? ag.name : id };
+        });
+    }
+    return [];
+  }
+
   function buildMessageElement(conv, msg) {
     const allNames = [...state.agents.flatMap((a) => [a.name, ...(a.aliases || [])]), '所有人', '全体成员'];
     if (msg.role === 'topic_divider') {
@@ -404,21 +446,57 @@
       ? `<div style="margin-top:8px"><button type="button" class="primary-btn btn-sm wb-login-inline-btn">一键微信扫码登录 WorkBuddy</button></div>`
       : '';
 
+    const relayTargets = extractRelayTargetsForBubble(conv, msg);
+    const relayPreview =
+      relayTargets.length <= 3
+        ? relayTargets.map((t) => t.name).join('、')
+        : `${relayTargets.slice(0, 3).map((t) => t.name).join('、')} 等 ${relayTargets.length} 人`;
+    const relayHtml =
+      relayTargets.length > 0
+        ? `<div class="msg-relay-row"><button type="button" class="msg-relay-btn" title="唤醒本条消息中 @ 的成员继续接力"><span class="msg-relay-icon">▶</span><span>唤醒被 @ 成员接力（${escapeHtml(relayPreview)}）</span></button></div>`
+        : '';
+
     row.innerHTML = `
       ${avatarHtml}
       <div class="msg-body-wrap">
         <div class="msg-sender-line">
-          <span>${escapeHtml(msg.role === 'user' ? '我' : msg.senderName || (agent && agent.name) || 'AI')}</span>
+          <span>${escapeHtml(msg.role === 'user' ? msg.senderName || '我' : msg.senderName || (agent && agent.name) || 'AI')}</span>
           ${isLeader ? '<span class="sender-leader-badge">组长</span>' : ''}
         </div>
         <div class="msg-bubble ${msg.status === 'error' ? 'error' : ''}">${displayHtml}</div>
         ${userAttsHtml}
         ${savedImgsHtml}
         ${wbLoginHtml}
+        ${relayHtml}
         ${touchedHtml}
         <div class="tool-hint ${msg.toolHint ? '' : 'hidden'}">${escapeHtml(msg.toolHint || '')}</div>
       </div>
     `;
+    const relayBtn = row.querySelector('.msg-relay-btn');
+    if (relayBtn) {
+      relayBtn.addEventListener('click', async () => {
+        relayBtn.disabled = true;
+        relayBtn.classList.remove('error');
+        const labelSpan = relayBtn.querySelector('span:last-child');
+        const origLabel = labelSpan ? labelSpan.textContent : '';
+        if (labelSpan) labelSpan.textContent = '已唤醒接力…';
+        try {
+          await api(`/api/conversations/${encodeURIComponent(conv.id)}/relay`, 'POST', { msgId: msg.id });
+          setTimeout(() => {
+            relayBtn.disabled = false;
+            if (labelSpan) labelSpan.textContent = origLabel;
+          }, 1500);
+        } catch (err) {
+          relayBtn.disabled = false;
+          relayBtn.classList.add('error');
+          if (labelSpan) labelSpan.textContent = String(err.message || '唤醒失败').slice(0, 28);
+          setTimeout(() => {
+            relayBtn.classList.remove('error');
+            if (labelSpan) labelSpan.textContent = origLabel;
+          }, 3000);
+        }
+      });
+    }
     const wbBtn = row.querySelector('.wb-login-inline-btn');
     if (wbBtn) {
       wbBtn.addEventListener('click', async () => {

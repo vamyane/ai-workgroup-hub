@@ -170,7 +170,11 @@ class GroupRouter {
     });
     this.broadcast('message_added', { convId, message: msg });
     this._markSeen(conv, agent.id);
-    this.mcpPostedThisTurn.set(`${convId}::${agent.id}`, clean);
+    const mcpKey = `${convId}::${agent.id}`;
+    const prevList = this.mcpPostedThisTurn.get(mcpKey);
+    const list = Array.isArray(prevList) ? prevList : [];
+    list.push(clean);
+    this.mcpPostedThisTurn.set(mcpKey, list);
     return { ok: true, messageId: msg.id };
   }
 
@@ -266,7 +270,7 @@ class GroupRouter {
 
     const userMsg = this.store.appendMessage(convId, {
       role: 'user',
-      senderName: '我',
+      senderName: (opts && opts.senderName && String(opts.senderName).trim()) || '我',
       text: text || (attList.length ? '（已发送附件）' : ''),
       attachments: attList.map(({ name, relPath, mime, isImage }) => ({ name, relPath, mime, isImage })),
       status: 'done',
@@ -381,6 +385,51 @@ class GroupRouter {
     );
   }
 
+  _extractRelayTargets(text, conv, excludeAgentId, allowMentionAllFallback = false) {
+    if (!text || !conv || !Array.isArray(conv.members)) return [];
+    const specific = this.extractMentions(text, conv.members, excludeAgentId);
+    if (specific.length > 0) return specific;
+    if (allowMentionAllFallback && this.isMentionAll(text)) {
+      return conv.members.filter((id) => id !== excludeAgentId);
+    }
+    return [];
+  }
+
+  getRelayTargetsForMessage(convId, msgId) {
+    const conv = this.store.getConversation(convId);
+    if (!conv || conv.type !== 'group') throw new Error('群聊不存在');
+    const msg = (conv.messages || []).find((m) => m.id === msgId);
+    if (!msg || msg.role !== 'agent') throw new Error('未找到对应的 AI 消息');
+    const targets = this._extractRelayTargets(msg.text, conv, msg.agentId, true);
+    return { conv, msg, targets };
+  }
+
+  async triggerMessageRelay(convId, msgId, opts = {}) {
+    const { conv, msg, targets } = this.getRelayTargetsForMessage(convId, msgId);
+    if (!targets.length) throw new Error('这条消息里没有可唤醒的其他群成员');
+
+    const targetNames = targets.map((id) => {
+      const a = this.agentsMap.get(id);
+      return a ? a.name : id;
+    });
+    const notice = this.store.appendMessage(conv.id, {
+      role: 'system',
+      text: `已根据「${msg.senderName || msg.agentId}」的点名，唤醒 ${targetNames.join('、')} 接力响应。`,
+      status: 'done',
+    });
+    this.broadcast('message_added', { convId: conv.id, message: notice });
+
+    const treatAsBroadcast = targets.length >= Math.max(conv.members.length - 1, 3);
+    await this._executeGroupLoop({
+      conv,
+      initialQueue: targets,
+      mentionAll: treatAsBroadcast,
+      attachments: [],
+      bypassBudget: Boolean(opts.bypassBudget),
+      relayContextMsg: msg,
+    });
+  }
+
   async _runGroupFlow(conv, userText, attachments = [], opts = {}) {
     const mentionAll = this.isMentionAll(userText);
     let queue = mentionAll
@@ -401,7 +450,25 @@ class GroupRouter {
       }
     }
 
-    if (this.usageLedger && !opts.bypassBudget) {
+    await this._executeGroupLoop({
+      conv,
+      initialQueue: queue,
+      mentionAll,
+      attachments,
+      bypassBudget: Boolean(opts.bypassBudget),
+      relayContextMsg: null,
+    });
+  }
+
+  async _executeGroupLoop({
+    conv,
+    initialQueue,
+    mentionAll = false,
+    attachments = [],
+    bypassBudget = false,
+    relayContextMsg = null,
+  }) {
+    if (this.usageLedger && !bypassBudget) {
       const check = this.usageLedger.checkBudget(conv.id);
       if (!check.allowed) {
         const warn = this.store.appendMessage(conv.id, {
@@ -415,27 +482,73 @@ class GroupRouter {
     }
 
     const allowedRoot = resolveRootBoundary(conv.workspaceDir, this.store.state.unifiedRootDir);
-    const maxHops = mentionAll ? Math.max(conv.maxHops || 3, conv.members.length) : conv.maxHops || 3;
-    const runState = { cancelled: false, currentAgentId: queue[0], hop: 0, maxHops };
+    const maxRounds = Math.min(Math.max(Number(conv.maxHops) || 3, 1), 6);
+    const maxHops = mentionAll ? Math.max(maxRounds, conv.members.length) : maxRounds;
+    const runState = { cancelled: false, currentAgentId: initialQueue[0], hop: 0, maxHops };
     this.runningConvs.set(conv.id, runState);
 
-    if (conv.parallelMode && queue.length > 1) {
-      runState.hop = queue.length;
-      this.broadcast('conv_state', { convId: conv.id, running: { ...runState, parallel: true } });
-      await Promise.allSettled(
-        queue.map((agentId) => {
-          const ag = this.agentsMap.get(agentId);
-          if (!ag) return Promise.resolve();
-          const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
-            this._buildGroupPrompt(conv, ag, allowedRoot, attachments, hasPriorContext, excludeIds, onDeliveredSnap);
-          const openaiHistory =
-            ag.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, ag) : null;
-          return this._executeAgentBubble(conv, ag, null, runState, allowedRoot, attachments, {
-            promptBuilder,
-            openaiHistory,
+    if (conv.parallelMode) {
+      let wave = [...initialQueue];
+      let round = 0;
+      const runMaxRounds = mentionAll ? 1 : maxRounds;
+      runState.maxHops = runMaxRounds;
+
+      while (wave.length > 0 && !runState.cancelled) {
+        if (round >= runMaxRounds) {
+          const limitMsg = this.store.appendMessage(conv.id, {
+            role: 'system',
+            text: `已自动配合接力 ${runMaxRounds} 轮，自动暂停等你拍板（可点击消息下方「唤醒被 @ 成员接力」继续）。`,
+            status: 'done',
           });
-        })
-      );
+          this.broadcast('message_added', { convId: conv.id, message: limitMsg });
+          break;
+        }
+
+        round += 1;
+        runState.hop = round;
+        runState.currentAgentId = wave[0];
+        this.broadcast('conv_state', { convId: conv.id, running: { ...runState, parallel: wave.length > 1 } });
+
+        const roundRelayCtx = round === 1 ? relayContextMsg : null;
+        const roundAtts = round === 1 ? attachments : [];
+        const results = await Promise.all(
+          wave.map(async (agentId) => {
+            const ag = this.agentsMap.get(agentId);
+            if (!ag) return { agentId, mentionSourceText: '' };
+            const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
+              this._buildGroupPrompt(
+                conv,
+                ag,
+                allowedRoot,
+                roundAtts,
+                hasPriorContext,
+                excludeIds,
+                onDeliveredSnap,
+                roundRelayCtx
+              );
+            const openaiHistory =
+              ag.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, ag) : null;
+            const res = await this._executeAgentBubble(conv, ag, null, runState, allowedRoot, roundAtts, {
+              promptBuilder,
+              openaiHistory,
+            });
+            return { agentId, mentionSourceText: (res && res.mentionSourceText) || '' };
+          })
+        );
+
+        if (runState.cancelled || mentionAll) break;
+
+        const nextWave = [];
+        for (const r of results) {
+          if (!r.mentionSourceText) continue;
+          const downstream = this._extractRelayTargets(r.mentionSourceText, conv, r.agentId, false);
+          for (const targetId of downstream) {
+            if (!nextWave.includes(targetId)) nextWave.push(targetId);
+          }
+        }
+        wave = nextWave;
+      }
+
       if (this.runningConvs.get(conv.id) === runState) {
         this.runningConvs.delete(conv.id);
         this.broadcast('conv_state', { convId: conv.id, running: null });
@@ -443,11 +556,13 @@ class GroupRouter {
       return;
     }
 
+    const queue = [...initialQueue];
+    const initialSet = new Set(initialQueue);
     while (queue.length > 0 && !runState.cancelled) {
       if (runState.hop >= maxHops) {
         const limitMsg = this.store.appendMessage(conv.id, {
           role: 'system',
-          text: `已自动配合接力 ${maxHops} 棒，自动暂停等你拍板（防止后台无限互聊消耗额度；如需继续可直接 @对应成员）。`,
+          text: `已自动配合接力 ${maxHops} 棒，自动暂停等你拍板（防止后台无限互聊消耗额度；如需继续可直接 @对应成员或点消息下方接力按钮）。`,
           status: 'done',
         });
         this.broadcast('message_added', { convId: conv.id, message: limitMsg });
@@ -462,19 +577,30 @@ class GroupRouter {
       runState.currentAgentId = agent.id;
       this.broadcast('conv_state', { convId: conv.id, running: { ...runState } });
 
+      const useRelayCtx = relayContextMsg && initialSet.has(agent.id) ? relayContextMsg : null;
       const promptBuilder = (hasPriorContext, excludeIds, onDeliveredSnap) =>
-        this._buildGroupPrompt(conv, agent, allowedRoot, attachments, hasPriorContext, excludeIds, onDeliveredSnap);
+        this._buildGroupPrompt(
+          conv,
+          agent,
+          allowedRoot,
+          attachments,
+          hasPriorContext,
+          excludeIds,
+          onDeliveredSnap,
+          useRelayCtx
+        );
       const openaiHistory =
         agent.mode === 'openai-compat' ? this._buildOpenAiHistory(conv, true, agent) : null;
-      const replyText = await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
+      const res = await this._executeAgentBubble(conv, agent, null, runState, allowedRoot, attachments, {
         promptBuilder,
         openaiHistory,
       });
 
       if (runState.cancelled) break;
 
-      if (replyText && !mentionAll) {
-        const downstream = this.extractMentions(replyText, conv.members, agent.id);
+      const mentionText = (res && res.mentionSourceText) || '';
+      if (mentionText && !mentionAll) {
+        const downstream = this._extractRelayTargets(mentionText, conv, agent.id, false);
         for (const targetId of downstream) {
           if (!queue.includes(targetId)) queue.push(targetId);
         }
@@ -494,7 +620,8 @@ class GroupRouter {
     attachments = [],
     hasPriorContext = false,
     excludeIds = null,
-    onDeliveredSnap = null
+    onDeliveredSnap = null,
+    relayContextMsg = null
   ) {
     const primeKey = `${conv.id}::${agent.id}`;
     const saved =
@@ -506,12 +633,20 @@ class GroupRouter {
     const hasMcp = Boolean(agent.mode === 'acp' && this.pool && typeof this.pool.hasMcpBridge === 'function' && this.pool.hasMcpBridge());
 
     const unseen = this._getUnseenMessages(conv, agent.id, isPrimed, excludeIds);
-    const transcript = unseen
-      .map((m) => {
-        const speaker = m.role === 'user' ? '用户' : m.senderName || m.agentId;
-        return `${speaker}：${m.text}`;
-      })
-      .join('\n');
+    const lines = unseen.map((m) => {
+      const speaker = m.role === 'user' ? '用户' : m.senderName || m.agentId;
+      return `${speaker}：${m.text}`;
+    });
+    if (relayContextMsg && relayContextMsg.text) {
+      const relaySpeaker = relayContextMsg.senderName || relayContextMsg.agentId || '同事';
+      const alreadyIncluded = unseen.some((m) => m.id === relayContextMsg.id);
+      if (!alreadyIncluded) {
+        lines.push(`请接力响应「${relaySpeaker}」的点名：\n${relaySpeaker}：${relayContextMsg.text}`);
+      } else {
+        lines.push(`（以上包含「${relaySpeaker}」对你的点名，请直接接力回应。）`);
+      }
+    }
+    const transcript = lines.join('\n');
 
     const attHint =
       !isWebAgent && attachments && attachments.length
@@ -539,7 +674,7 @@ class GroupRouter {
       .join('、');
 
     const persona = (this.store.state.personas && this.store.state.personas[agent.id]) || '';
-    const headerLines = [`[群聊：${conv.name}｜你是 ${agent.name}｜成员：${memberNames}]`];
+    const headerLines = [`[群聊：${conv.name}｜你是 ${agent.name}｜成员：${memberNames}｜需指派或请人接力时直接写 @成员名]`];
     if (conv.groupRule && conv.groupRule.trim() && !/需要谁配合就在回复里/.test(conv.groupRule)) {
       headerLines.push(`群规：${conv.groupRule.trim()}`);
     }
@@ -549,7 +684,7 @@ class GroupRouter {
     if (!isWebAgent) {
       headerLines.push(`默认产出目录：${conv.workspaceDir}（生成的文档、代码、素材请优先保存在此目录；可自由读取电脑上已有项目作为参考）。`);
       if (hasMcp) {
-        headerLines.push('已接入 workgroup-chat MCP，可直接调用工具读写群消息；也可直接回复，需要别人接力时 @对方名字。');
+        headerLines.push('已接入 workgroup-chat MCP，可直接调用工具读写群消息。');
       }
     }
 
@@ -636,7 +771,7 @@ class GroupRouter {
           true
         );
         this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
-        return '';
+        return { replyText: '', mentionSourceText: '' };
       }
 
       const afterSnap = snapshotDirMtimes(allowedRoot);
@@ -644,16 +779,20 @@ class GroupRouter {
       const savedImages = result && Array.isArray(result.savedImages) ? result.savedImages : [];
       const extraTouched = result && Array.isArray(result.touchedFiles) ? result.touchedFiles : [];
       const touchedFiles = [...new Set([...extraTouched, ...diffFiles])].slice(0, 8);
-      const mcpPosted = this.mcpPostedThisTurn.get(`${conv.id}::${agent.id}`);
+      const mcpRaw = this.mcpPostedThisTurn.get(`${conv.id}::${agent.id}`);
+      const mcpList = Array.isArray(mcpRaw) ? mcpRaw : mcpRaw ? [mcpRaw] : [];
       this.mcpPostedThisTurn.delete(`${conv.id}::${agent.id}`);
+      const mcpAllText = mcpList.join('\n');
+      const mcpLast = mcpList.length > 0 ? mcpList[mcpList.length - 1] : '';
       const rawFinal = (result && result.text && result.text.trim()) || '';
       const finalText =
         rawFinal ||
-        (mcpPosted
+        (mcpLast
           ? '（已通过群聊工具发言）'
           : blockedPaths.length > 0
           ? `操作被目录守卫拦截（路径：${blockedPaths.slice(0, 2).join('、')}），因此未完成回复。`
           : '（已完成操作，无额外文本输出）');
+      const mentionSourceText = [mcpAllText, rawFinal].filter(Boolean).join('\n');
       this.primedSessions.add(`${conv.id}::${agent.id}`);
       if (conv.type === 'group') {
         this._markSeen(conv, agent.id, [...deliveredIdsSnap, bubble.id]);
@@ -673,12 +812,13 @@ class GroupRouter {
         this.broadcast('usage_updated', this.usageLedger.getSummary());
       }
       // If agent already posted the exact text via MCP tool, avoid echoing a duplicate bubble
-      if (mcpPosted && (!rawFinal || rawFinal === mcpPosted)) {
+      if (mcpLast && (!rawFinal || rawFinal === mcpLast)) {
         const idx = conv.messages.findIndex((m) => m.id === bubble.id);
         if (idx !== -1) conv.messages.splice(idx, 1);
-        this.store._save();
+        if (typeof this.store.save === 'function') this.store.save();
+        else if (typeof this.store._save === 'function') this.store._save();
         this.broadcast('conv_updated', { conversation: conv });
-        return mcpPosted;
+        return { replyText: mcpLast, mentionSourceText };
       }
       const updated = this.store.updateMessage(
         conv.id,
@@ -687,7 +827,7 @@ class GroupRouter {
         true
       );
       this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
-      return finalText;
+      return { replyText: finalText, mentionSourceText };
     } catch (err) {
       const status = runState.cancelled ? 'stopped' : 'error';
       const cur = conv.messages.find((m) => m.id === bubble.id);
@@ -707,7 +847,7 @@ class GroupRouter {
         true
       );
       this.broadcast('message_updated', { convId: conv.id, msgId: bubble.id, patch: updated });
-      return '';
+      return { replyText: '', mentionSourceText: '' };
     }
   }
 }

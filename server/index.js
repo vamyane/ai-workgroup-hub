@@ -13,6 +13,7 @@ const { GroupRouter } = require('./group-router');
 const { BrowserRegistry } = require('./browser-registry');
 const { UsageLedger } = require('./usage-ledger');
 const { SessionStore } = require('./session-store');
+const { ExternalController } = require('./external-controller');
 const { WorkflowModsStore, instantiateGroupFromMod } = require('./workflow-mods');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -105,6 +106,15 @@ function createHubServer() {
     usageLedger,
     sessionStore,
     broadcast,
+  });
+
+  const externalController = new ExternalController({
+    store,
+    router,
+    pool,
+    agentsManager,
+    broadcast,
+    dataDir,
   });
 
   function refreshAgentsLive() {
@@ -304,6 +314,25 @@ function createHubServer() {
           const body = await readJsonBody(req);
           return sendJson(res, 200, router.handleMcpPost(body));
         }
+      }
+
+      // External commander protocol (Streamable HTTP MCP + REST API)
+      if (req.method === 'POST' && pathname === '/mcp') {
+        const body = await readJsonBody(req);
+        return await externalController.handleMcpHttp(req, res, urlObj, body);
+      }
+
+      if (req.method === 'GET' && pathname === '/api/ext/info') {
+        return sendJson(res, 200, externalController.getClientSetupInfo());
+      }
+
+      if (req.method === 'POST' && pathname === '/api/ext/config') {
+        const body = await readJsonBody(req);
+        return sendJson(res, 200, externalController.updateConfig(body));
+      }
+
+      if (pathname.startsWith('/api/ext/')) {
+        return await externalController.handleRest(req, res, pathname, urlObj, readJsonBody);
       }
 
       if (req.method === 'POST' && pathname === '/api/agents/save') {
@@ -623,6 +652,29 @@ function createHubServer() {
         return sendJson(res, 200, { ok: true });
       }
 
+      const relayMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/relay$/);
+      if (relayMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(relayMatch[1]);
+        const body = await readJsonBody(req);
+        if (router.isRunning(convId)) {
+          return sendJson(res, 409, { error: '当前对话正在执行中，请等待完成或点击「立即停止」后再唤醒接力。' });
+        }
+        let targets;
+        try {
+          const info = router.getRelayTargetsForMessage(convId, body.msgId);
+          targets = info.targets;
+          if (!targets || targets.length === 0) {
+            return sendJson(res, 400, { error: '这条消息里没有可唤醒的其他群成员。' });
+          }
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message || '无法发起接力' });
+        }
+        router.triggerMessageRelay(convId, body.msgId, { bypassBudget: Boolean(body.bypassBudget) }).catch((err) => {
+          console.error('[triggerMessageRelay error]', err);
+        });
+        return sendJson(res, 200, { ok: true, targets });
+      }
+
       if (req.method === 'GET' && pathname.startsWith('/extracted-icons/')) {
         return serveSafeFile(res, EXTRACTED_ICONS_DIR, pathname.slice('/extracted-icons/'.length));
       }
@@ -647,6 +699,7 @@ function createHubServer() {
     store,
     setHubUrl(hubUrl) {
       pool.setMcpBridge({ hubUrl, mcpToken });
+      externalController.setHubUrl(hubUrl);
     },
     dispose() {
       pool.disposeAll();
