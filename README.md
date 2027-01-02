@@ -8,7 +8,11 @@
 
 ![多 AI 群聊协作演示](./docs/screenshots/demo.gif)
 
-> **直接下载（Windows 便携版，免装 Node.js）**：前往 [GitHub Releases 最新版](https://github.com/vamyane/ai-workgroup-hub/releases/latest) 下载 `AIWorkgroupHub-v2.9.0-win-x64.zip`（附 `SHA256SUMS.txt` 校验），解压后双击 `AI工作群.exe` 即可使用。
+> **直接下载（Windows 免装 Node.js）**：前往 [GitHub Releases 最新版](https://github.com/vamyane/ai-workgroup-hub/releases/latest) 选择下载：
+> - **安装版（推荐）**：`AIWorkgroupHub-Setup-v2.9.0-win-x64.exe`（图形安装向导、支持自定义安装目录、开始菜单/桌面快捷方式与系统卸载，升级自动保留 `data/` 数据）
+> - **便携版**：`AIWorkgroupHub-v2.9.0-win-x64.zip`（解压后双击 `AI工作群.exe` 即用）
+>
+> 两个包均附 `SHA256SUMS.txt` 校验值。
 
 ## 界面预览
 
@@ -48,10 +52,10 @@
 
 ## 快速开始
 
-### 方式一：直接下载便携版（推荐）
+### 方式一：直接下载安装包或便携版（推荐）
 
-1. 打开 [Releases 页面](https://github.com/vamyane/ai-workgroup-hub/releases/latest)，下载 `AIWorkgroupHub-v2.9.0-win-x64.zip`（可选同时下载 `SHA256SUMS.txt` 校验完整性）。
-2. 解压到任意可写目录，双击 `AI工作群.exe` 启动（已内置运行时，**无需安装 Node.js**）。
+1. 打开 [Releases 页面](https://github.com/vamyane/ai-workgroup-hub/releases/latest)，推荐下载安装版 `AIWorkgroupHub-Setup-v2.9.0-win-x64.exe`，或便携版 `AIWorkgroupHub-v2.9.0-win-x64.zip`（可选同时下载 `SHA256SUMS.txt` 校验完整性）。
+2. 安装版双击按向导完成安装即可（默认安装至当前用户目录，无需管理员权限；升级时自动保留 `data/` 数据）；便携版解压到任意可写目录后双击 `AI工作群.exe` 启动（均已内置运行时，**无需安装 Node.js**）。
 3. 首次启动会进入扫描向导，自动探测你电脑上已安装的 AI 工具与本地模型服务，勾选后即可进群。
 
 > 若 Windows 弹出 SmartScreen「Windows 已保护你的电脑」，属于未商业签名开源软件的常见提示，点击「**更多信息 → 仍要运行**」即可（见下方 FAQ）。
@@ -84,7 +88,13 @@ npm run web
 npm run dist
 ```
 
-或者使用便携脚本直接打包可执行目录（默认输出到 `dist\AIWorkgroupHub`）：
+或者使用脚本直接构建 NSIS 安装版与便携版（需本机安装 NSIS 3.x）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-win-installer.ps1
+```
+
+或者仅构建便携可执行目录（默认输出到 `dist\AIWorkgroupHub`）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build-win-exe.ps1

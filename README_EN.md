@@ -10,7 +10,9 @@ Instead of juggling five separate terminals and browser tabs, you keep one nativ
 
 ![Multi-AI Group Chat Demo](./docs/screenshots/demo.gif)
 
-> **Windows Portable Download (no Node.js required)**: Grab `AIWorkgroupHub-v2.9.0-win-x64.zip` (plus `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest), extract to a writable folder, and launch `AI工作群.exe`.
+> **Windows Downloads (no Node.js required)**: Grab either build from [GitHub Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest) (both verified in `SHA256SUMS.txt`):
+> - **Installer (Recommended)**: `AIWorkgroupHub-Setup-v2.9.0-win-x64.exe` (guided per-user setup, customizable install path, Start Menu/Desktop shortcuts, Add/Remove Programs uninstaller, preserves `data/` on upgrade)
+> - **Portable ZIP**: `AIWorkgroupHub-v2.9.0-win-x64.zip` (extract and launch `AI工作群.exe`)
 
 ## Screenshots
 
@@ -43,10 +45,10 @@ Instead of juggling five separate terminals and browser tabs, you keep one nativ
 
 ## Quick Start
 
-### Option 1: Windows Portable Build (Recommended)
+### Option 1: Windows Installer or Portable Build (Recommended)
 
-1. Download `AIWorkgroupHub-v2.9.0-win-x64.zip` (and optionally `SHA256SUMS.txt`) from [Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest).
-2. Extract to any writable folder and run `AI工作群.exe` (no Node.js installation required).
+1. Download `AIWorkgroupHub-Setup-v2.9.0-win-x64.exe` (recommended) or `AIWorkgroupHub-v2.9.0-win-x64.zip` (and optionally `SHA256SUMS.txt`) from [Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest).
+2. Run the setup wizard (per-user install, no admin required, preserves `data/` across upgrades), or extract the portable zip to any writable folder and run `AI工作群.exe` (no Node.js required).
 3. Follow the first-run wizard to scan local tools/models and pick the members you want in your workspace.
 
 ### Option 2: Run from Source
@@ -66,7 +68,13 @@ Standalone local web server mode (prints a one-time URL with session token in th
 npm run web
 ```
 
-Build a portable Windows directory:
+Build the Windows NSIS installer and portable archive (requires NSIS 3.x):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-win-installer.ps1
+```
+
+Build a portable Windows directory only:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build-win-exe.ps1
