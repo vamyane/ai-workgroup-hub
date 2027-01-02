@@ -43,6 +43,19 @@ Instead of juggling five separate terminals and browser tabs, you keep one nativ
   - Heuristic workspace permission guard with interactive approval cards (allow once / add read-only directory allowlist / deny). Default **Guide** mode redirects temp files to `.tmp` and warns/blocks destructive deletes outside the workspace; optional **Strict** mode checks common write tools, script interpreters, and parent traversals (**not an OS sandbox**).
 - **Everyday Workflow Extras**: Clipboard/drag-and-drop image & file attachments, topic dividers with Markdown export, separate API/subscription usage tracking with daily budget caps, auto icon extraction from `.exe`/`.lnk`, and declarative `.hubmod.json` team workflow templates (zero executable code).
 
+### Model Selection & Native Client Display Behavior
+
+Because each AI client exposes a different integration protocol, **conversation visibility and model-picker displays inside the native desktop or web app** can differ from what AI Workgroup Hub actually sends:
+
+| AI Tool / Transport | Visible in Native App? | Model & Thinking-Effort Behavior |
+| :--- | :--- | :--- |
+| **Doubao (ACP)** | Yes (cloud-synced) | Doubao's ACP server applies model/effort switches with `sessionOnly: true` and intentionally does not update the desktop app's bottom-right model picker. Actual requests use the supported model and effort selected in AI Workgroup Hub even if the desktop UI still displays your previous desktop default. |
+| **WorkBuddy / Antigravity / DeepSeek Harness / OpenCode / Muse Code (Headless ACP / CLI)** | No (isolated headless session) | Runs in isolated headless sessions — conversations do not appear in the native desktop UI, and Hub selections apply to the active session without changing your desktop app defaults. |
+| **Claude Code (`claude -p`) / Codex CLI (`codex exec`) (One-shot CLI)** | No (isolated headless session) | Runs headlessly (not mirrored to Claude/ChatGPT desktop or web UIs). The active model comes from your local CLI default config or any `--model` flag added under **Settings → AI Members → Args**. |
+| **Gemini Web (Dedicated CDP Bridge)** | Yes (browser tab) | Clicks the page's own mode (`Chat`/`Task`), model, and thinking-level controls directly, so the browser UI always matches what is executed (note: Gemini's web Task mode does not expose thinking levels). |
+| **ChatGPT / Claude / Muse / Qwen / Kimi / Yuanbao Web (Generic Web Bridge)** | Yes (browser tab) | Sends prompts through the open browser tab directly — the active model and toggle states are whatever you currently select in that web tab (WYSIWYG). |
+| **OpenAI-compatible APIs / Ollama / LM Studio** | N/A | Passes the selected model directly in every HTTP request payload. |
+
 ## Quick Start
 
 ### Option 1: Windows Installer or Portable Build (Recommended)
@@ -87,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-win-exe.ps1
 ├── server/            # HTTP/SSE server, ACP pool, session store, internal/external MCP, web bridges, guard
 ├── public/            # Frontend UI, Light/Dark themes, settings hub, and modal modules
 ├── assets/            # App icon
-├── scripts/           # Windows portable packaging script
+├── scripts/           # Windows NSIS installer and portable packaging scripts
 └── docs/screenshots/  # Demo GIF and screenshots (recorded from synthetic demo data)
 ```
 
