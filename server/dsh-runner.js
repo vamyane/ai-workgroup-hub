@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { buildIsolatedEnv } = require('./workspace-guard');
+const { checkProcessTreeAliveAndBusy } = require('./process-watchdog');
 
 const ELECTRON_ENV_KEYS = [
   'ELECTRON_RUN_AS_NODE',
@@ -256,8 +257,11 @@ function _execDshOnce({
     let hadToolUse = false;
     let idleTimer = null;
     let maxTimer = null;
-    const IDLE_MS = 5 * 60 * 1000;
-    const MAX_MS = 20 * 60 * 1000;
+    let inToolCall = false;
+    let touchSeq = 0;
+    const IDLE_MS = 10 * 60 * 1000;
+    const TOOL_IDLE_MS = 15 * 60 * 1000;
+    const MAX_MS = 0; // 0 = no wall-clock cap for active multi-hour tasks
 
     const clearWatchdogs = () => {
       if (idleTimer) {
@@ -272,12 +276,42 @@ function _execDshOnce({
 
     const touchWatchdog = () => {
       if (settled) return;
+      touchSeq += 1;
       if (idleTimer) clearTimeout(idleTimer);
+      const effectiveIdle = inToolCall ? Math.max(IDLE_MS, TOOL_IDLE_MS) : IDLE_MS;
       idleTimer = setTimeout(() => {
         if (settled) return;
-        killProc(proc);
-        finishReject(new Error('DeepSeek Harness 响应超时（超过 5 分钟无新输出）'), 'timeout_idle');
-      }, IDLE_MS);
+        const mySeq = touchSeq;
+        if (!proc || !proc.pid) {
+          killProc(proc);
+          finishReject(new Error('DeepSeek Harness 超过预期时间无新输出且后台进程无活跃计算（疑似卡死或网络中断），已自动中止，请稍后重试'), 'timeout_idle');
+          return;
+        }
+        Promise.resolve(checkProcessTreeAliveAndBusy(proc.pid, { sampleDelayMs: 2000, minDeltaCpuMs: 150 }))
+          .then((probe) => {
+            if (settled || touchSeq !== mySeq) return;
+            if (probe && probe.alive === false) {
+              finishReject(new Error('DeepSeek Harness 后台进程已意外退出且未返回结果，请重试'), 'exited');
+              return;
+            }
+            if (probe && probe.busy) {
+              const desc =
+                Array.isArray(probe.descendants) && probe.descendants.length > 0
+                  ? `：${probe.descendants.slice(0, 3).join('、')}`
+                  : '';
+              if (onTool) onTool(`长任务持续执行中（进程仍在活跃计算${desc}）…`);
+              touchWatchdog();
+              return;
+            }
+            killProc(proc);
+            finishReject(new Error('DeepSeek Harness 超过预期时间无新输出且后台进程无活跃计算（疑似卡死或网络中断），已自动中止，请稍后重试'), 'timeout_idle');
+          })
+          .catch(() => {
+            if (settled || touchSeq !== mySeq) return;
+            killProc(proc);
+            finishReject(new Error('DeepSeek Harness 超过预期时间无新输出且后台进程无活跃计算（疑似卡死或网络中断），已自动中止，请稍后重试'), 'timeout_idle');
+          });
+      }, effectiveIdle);
     };
 
     const persistSession = (sid) => {
@@ -311,11 +345,13 @@ function _execDshOnce({
     };
 
     touchWatchdog();
-    maxTimer = setTimeout(() => {
-      if (settled) return;
-      killProc(proc);
-      finishReject(new Error('DeepSeek Harness 响应超时（已达 20 分钟总上限）'), 'timeout_max');
-    }, MAX_MS);
+    if (MAX_MS > 0) {
+      maxTimer = setTimeout(() => {
+        if (settled) return;
+        killProc(proc);
+        finishReject(new Error('DeepSeek Harness 本轮持续运行已达设定的最长等待上限，已自动中止'), 'timeout_max');
+      }, MAX_MS);
+    }
 
     const onAbort = () => {
       aborted = true;
@@ -351,6 +387,7 @@ function _execDshOnce({
         return;
       }
       if (ev.type === 'thinking') {
+        inToolCall = false;
         if (!thinkingNotified && onTool) {
           thinkingNotified = true;
           onTool('正在深度思考...');
@@ -358,12 +395,14 @@ function _execDshOnce({
         return;
       }
       if (ev.type === 'text' && typeof ev.text === 'string') {
+        inToolCall = false;
         if (ev.text.length > 0) hadOutput = true;
         fullText += ev.text;
         if (onChunk) onChunk(ev.text, fullText);
         return;
       }
       if (ev.type === 'tool_use' || ev.type === 'tool_call') {
+        inToolCall = true;
         hadToolUse = true;
         if (onTool) {
           const label = ev.name || ev.title || '正在执行工具...';
@@ -402,7 +441,9 @@ function _execDshOnce({
     });
 
     proc.stderr.on('data', (chunk) => {
-      stderrBuf += chunk.toString('utf8');
+      const text = chunk.toString('utf8');
+      if (text.trim()) touchWatchdog();
+      stderrBuf += text;
       if (stderrBuf.length > 2000) {
         stderrBuf = stderrBuf.slice(-2000);
       }

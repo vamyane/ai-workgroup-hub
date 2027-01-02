@@ -646,10 +646,11 @@
             .join('')}</div>`
         : '';
 
+    const isTimeoutMsg = /响应超时|疑似卡死|已达.*上限|无活跃计算/.test(msg.text || '');
     const isAuthIssue =
       msg.role === 'agent' &&
       msg.status === 'error' &&
-      (/登录|扫码|Cookie|过期|Authentication|401|403|未授权|Sign in/i.test(msg.text || '') ||
+      ((!isTimeoutMsg && /登录|扫码|Cookie|过期|Authentication|401|403|未授权|Sign in/i.test(msg.text || '')) ||
         (msg.agentId && state.agentHealth && state.agentHealth[msg.agentId] === 'needs_auth'));
 
     const actionBtns = [];

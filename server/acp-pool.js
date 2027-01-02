@@ -10,11 +10,12 @@ const { runGeminiWebTurn, probeGeminiWebCapabilities } = require('./gemini-web-b
 const { runWebChatTurn } = require('./web-chat-bridge');
 const { runDshTurn, getDshCapabilities, abortDshAgent, abortDshConversation, abortAllDsh, resetDshConversation, resetDshAgentSession, evictDshAgent } = require('./dsh-runner');
 const { decryptSecret } = require('./secret-vault');
+const { checkProcessTreeAliveAndBusy } = require('./process-watchdog');
 
 const IDLE_TIMEOUT_MS = 20 * 60 * 1000;
-const PROMPT_INACTIVITY_TIMEOUT_MS = 5 * 60 * 1000;
-const TOOL_INACTIVITY_TIMEOUT_MS = 12 * 60 * 1000;
-const PROMPT_MAX_TOTAL_TIMEOUT_MS = 20 * 60 * 1000;
+const PROMPT_INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
+const TOOL_INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
+const PROMPT_MAX_TOTAL_TIMEOUT_MS = 0; // 0 = no wall-clock cap for active multi-hour tasks
 const FATAL_STDERR_RE = /(AI_APICallError:[^\n"]+|Free usage limit reached[^\n"]*|Authentication required[^\n"]*|quota reached[^\n"]*|no longer supported[^\n"]*|muse:\s*sign-in[^\n"]*)/i;
 const ELECTRON_ENV_KEYS = [
   'ELECTRON_RUN_AS_NODE',
@@ -58,7 +59,17 @@ function formatFriendlyAgentError(agent, rawMsg, stderrTail = '') {
     return `${name} 的旧版命令行接口已停止支持，请在「管理 AI 成员」中重新扫描更新接入方式。`;
   }
   if (/响应超时/.test(String(rawMsg || ''))) {
-    return `${name} 响应超时，可能是网络波动或该工具正在等待终端登录确认，请稍后重试。`;
+    const raw = String(rawMsg || '');
+    if (/已达单轮最长等待上限/.test(raw)) {
+      return `${name} 本轮持续运行已达设定的最长等待上限，已自动中止。`;
+    }
+    if (/进程已意外退出/.test(raw)) {
+      return `${name} 后台进程已意外退出且未返回结果，请稍后重试。`;
+    }
+    if (/长时间无新进展/.test(raw)) {
+      return `${name} 超过预期时间无新输出且后台进程无活跃计算（疑似卡死或网络中断），已自动中止，请稍后重试。`;
+    }
+    return `${name} 通信响应超时（${raw.replace(/^.*?\(|\)$/g, '') || '初始化'}），可能是网络波动或客户端初始化卡住，请稍后重试。`;
   }
   return String(rawMsg || `${name} 调用出错`);
 }
@@ -200,7 +211,14 @@ class AcpSessionWorker {
 
   _touchIdle() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => this.dispose(), IDLE_TIMEOUT_MS);
+    this.idleTimer = setTimeout(() => {
+      if (this.activeTurn) {
+        this._touchIdle();
+        return;
+      }
+      this.dispose();
+    }, IDLE_TIMEOUT_MS);
+    if (this.idleTimer && typeof this.idleTimer.unref === 'function') this.idleTimer.unref();
   }
 
   async ensureReady() {
@@ -601,6 +619,8 @@ class AcpSessionWorker {
         const friendly = formatFriendlyAgentError(this.agent, m[1].trim(), this.stderrBuf);
         turn.reject(new Error(friendly));
         this.dispose();
+      } else if (text.trim() && this.activeTurn.touch) {
+        this.activeTurn.touch();
       }
     }
   }
@@ -757,7 +777,7 @@ class AcpSessionWorker {
       });
   }
 
-  async prompt(text, { onChunk, onTool, onBlocked, inactivityTimeoutMs, maxTotalTimeoutMs } = {}) {
+  async prompt(text, { onChunk, onTool, onBlocked, inactivityTimeoutMs, maxTotalTimeoutMs, probeProcessTree } = {}) {
     await this.ensureReady();
     this._touchIdle();
 
@@ -840,12 +860,47 @@ class AcpSessionWorker {
         reject(err);
       };
 
+      let touchSeq = 0;
       const touch = () => {
         if (settled) return;
+        touchSeq += 1;
         this._touchIdle();
         if (inactivityTimer) clearTimeout(inactivityTimer);
         const effectiveIdle = this._inToolCall ? Math.max(idleMs, TOOL_INACTIVITY_TIMEOUT_MS) : idleMs;
-        inactivityTimer = setTimeout(() => onTimeout('长时间无新进展'), effectiveIdle);
+        inactivityTimer = setTimeout(() => {
+          if (settled) return;
+          const mySeq = touchSeq;
+          const shouldProbe =
+            Boolean(this.proc && this.proc.pid) &&
+            (typeof probeProcessTree === 'function' || effectiveIdle >= 5000);
+          if (!shouldProbe) {
+            onTimeout('长时间无新进展');
+            return;
+          }
+          const probeFn = typeof probeProcessTree === 'function' ? probeProcessTree : checkProcessTreeAliveAndBusy;
+          Promise.resolve(probeFn(this.proc.pid, { sampleDelayMs: 2000, minDeltaCpuMs: 150 }))
+            .then((probe) => {
+              if (settled || touchSeq !== mySeq) return;
+              if (probe && probe.alive === false) {
+                onTimeout('进程已意外退出且未返回结果');
+                return;
+              }
+              if (probe && probe.busy) {
+                const desc =
+                  Array.isArray(probe.descendants) && probe.descendants.length > 0
+                    ? `：${probe.descendants.slice(0, 3).join('、')}`
+                    : '';
+                if (onTool) onTool(`长任务持续执行中（进程仍在活跃计算${desc}）…`);
+                touch();
+                return;
+              }
+              onTimeout('长时间无新进展且进程无活跃计算');
+            })
+            .catch(() => {
+              if (settled || touchSeq !== mySeq) return;
+              onTimeout('长时间无新进展');
+            });
+        }, effectiveIdle);
       };
 
       this.activeTurn = {
@@ -870,7 +925,9 @@ class AcpSessionWorker {
       };
 
       touch();
-      maxTimer = setTimeout(() => onTimeout('已达单轮最长等待上限'), totalMs);
+      if (totalMs > 0) {
+        maxTimer = setTimeout(() => onTimeout('已达单轮最长等待上限'), totalMs);
+      }
 
       this._rpc(
         'session/prompt',
@@ -1908,4 +1965,4 @@ class RunnerPool {
   }
 }
 
-module.exports = { RunnerPool, AcpSessionWorker };
+module.exports = { RunnerPool, AcpSessionWorker, formatFriendlyAgentError };
