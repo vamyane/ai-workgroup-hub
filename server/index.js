@@ -1303,6 +1303,7 @@ function createHubServer() {
         const body = await readJsonBody(req);
         const conv = store.updateGroup(convId, body);
         if (!conv) return sendJson(res, 404, { error: '未找到该群聊' });
+        if (body && body.maxHops !== undefined) router.syncActiveMaxHops(convId);
         broadcast('conv_updated', { conversation: conv });
         return sendJson(res, 200, { ok: true, conversation: conv });
       }
@@ -1367,6 +1368,7 @@ function createHubServer() {
         const body = await readJsonBody(req);
         const conv = store.updateGroup(convId, { maxHops: body.maxHops });
         if (!conv) return sendJson(res, 404, { error: '未找到该群聊' });
+        router.syncActiveMaxHops(convId);
         broadcast('conv_updated', { conversation: conv });
         return sendJson(res, 200, { ok: true, conversation: conv });
       }

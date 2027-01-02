@@ -386,6 +386,20 @@ class GroupRouter {
     this.broadcast('conv_state', { convId, running: this.isRunning(convId) });
   }
 
+  syncActiveMaxHops(convId) {
+    const set = this.convRuns.get(convId);
+    if (!set || set.size === 0) return;
+    let changed = false;
+    for (const runState of set) {
+      if (runState && typeof runState.refreshMaxHops === 'function') {
+        const prev = runState.maxHops;
+        runState.refreshMaxHops();
+        if (runState.maxHops !== prev) changed = true;
+      }
+    }
+    if (changed) this._broadcastConvState(convId);
+  }
+
   getBusyAgents(convId) {
     const busy = new Set();
     const prefix = `${convId}::`;
@@ -873,9 +887,19 @@ class GroupRouter {
     }
 
     const allowedRoot = resolveRootBoundary(conv.workspaceDir, this.store.state.unifiedRootDir);
-    const maxRounds = forceMaxHops !== null ? normalizeMaxHops(forceMaxHops, 1) : normalizeMaxHops(conv.maxHops, 3); // 0 === unlimited
-    const isUnlimited = maxRounds === 0;
-    const maxHops = isUnlimited ? 0 : (mentionAll ? Math.max(maxRounds, conv.members.length) : maxRounds);
+    const getLiveParallelMaxRounds = () =>
+      mentionAll
+        ? 1
+        : forceMaxHops !== null
+        ? normalizeMaxHops(forceMaxHops, 1)
+        : normalizeMaxHops(conv.maxHops, 3);
+    const getLiveSerialMaxHops = () => {
+      const mr =
+        forceMaxHops !== null
+          ? normalizeMaxHops(forceMaxHops, 1)
+          : normalizeMaxHops(conv.maxHops, 3);
+      return mr === 0 ? 0 : mentionAll ? Math.max(mr, conv.members.length) : mr;
+    };
 
     // Convergence gatekeeper (收口模式): wait for reviewers to finish, then wake single summarizer once
     const rawSummarizerId = conv.collab && conv.collab.summarizerId ? String(conv.collab.summarizerId).trim() : '';
@@ -892,7 +916,8 @@ class GroupRouter {
       cancelled: false,
       currentAgentId: initialQueue[0],
       hop: 0,
-      maxHops,
+      maxHops: conv.parallelMode ? getLiveParallelMaxRounds() : getLiveSerialMaxHops(),
+      refreshMaxHops: null,
       activeAgents: new Set(),
     };
     this._registerRun(conv.id, runState);
@@ -902,6 +927,7 @@ class GroupRouter {
         const reviewers = initialQueue.filter((id) => id !== rawSummarizerId);
         const sumAgent = this.agentsMap.get(rawSummarizerId);
         runState.maxHops = reviewers.length + 1;
+        runState.refreshMaxHops = null;
         let okNames = [];
 
         if (conv.parallelMode) {
@@ -1004,10 +1030,14 @@ class GroupRouter {
       if (conv.parallelMode) {
         let wave = [...initialQueue];
         let round = 0;
-        const runMaxRounds = mentionAll ? 1 : maxRounds;
-        runState.maxHops = runMaxRounds;
+        runState.refreshMaxHops = () => {
+          runState.maxHops = getLiveParallelMaxRounds();
+        };
+        runState.refreshMaxHops();
 
         while (wave.length > 0 && !runState.cancelled) {
+          const runMaxRounds = getLiveParallelMaxRounds();
+          runState.maxHops = runMaxRounds;
           if (runMaxRounds > 0 && round >= runMaxRounds) {
             const limitMsg = this.store.appendMessage(conv.id, {
               role: 'system',
@@ -1086,11 +1116,17 @@ class GroupRouter {
 
       const queue = [...initialQueue];
       const initialSet = new Set(initialQueue);
+      runState.refreshMaxHops = () => {
+        runState.maxHops = getLiveSerialMaxHops();
+      };
+      runState.refreshMaxHops();
       while (queue.length > 0 && !runState.cancelled) {
-        if (!isUnlimited && runState.hop >= maxHops) {
+        const liveMaxHops = getLiveSerialMaxHops();
+        runState.maxHops = liveMaxHops;
+        if (liveMaxHops > 0 && runState.hop >= liveMaxHops) {
           const limitMsg = this.store.appendMessage(conv.id, {
             role: 'system',
-            text: `已自动配合接力 ${maxHops} 轮，自动暂停等你拍板（如需继续可直接 @对应成员、点消息下方接力按钮，或在底部调整「自动接力轮数」）。`,
+            text: `已自动配合接力 ${liveMaxHops} 轮，自动暂停等你拍板（如需继续可直接 @对应成员、点消息下方接力按钮，或在底部调整「自动接力轮数」）。`,
             status: 'done',
           });
           this.broadcast('message_added', { convId: conv.id, message: limitMsg });
