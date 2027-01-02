@@ -30,6 +30,9 @@
     conversations: [],
     unifiedRootDir: '',
     workspaceGuardMode: 'guide',
+    extraReadOnlyDirs: [],
+    sendKeyMode: 'enter',
+    privacyMode: false,
     defaultWorkspace: '',
     activeConvId: null,
     running: {},
@@ -37,7 +40,10 @@
     capsCache: {},
     activeAgents: {},
     agentHealth: {},
+    pendingApprovals: [],
   };
+  let isSendingMsg = false;
+  let atSelectedIdx = 0;
 
   const els = {
     globalActiveBar: document.getElementById('globalActiveBar'),
@@ -57,11 +63,17 @@
     runningBanner: document.getElementById('runningBanner'),
     runningText: document.getElementById('runningText'),
     btnStopRun: document.getElementById('btnStopRun'),
+    collabBarHost: document.getElementById('collabBarHost'),
+    guardApprovalTray: document.getElementById('guardApprovalTray'),
     messageStream: document.getElementById('messageStream'),
     mentionBar: document.getElementById('mentionBar'),
     mentionPills: document.getElementById('mentionPills'),
     parallelToggleWrap: document.getElementById('parallelToggleWrap'),
     chkParallelMode: document.getElementById('chkParallelMode'),
+    relayRoundsWrap: document.getElementById('relayRoundsWrap'),
+    selGroupMaxHops: document.getElementById('selGroupMaxHops'),
+    summarizerWrap: document.getElementById('summarizerWrap'),
+    selGroupSummarizer: document.getElementById('selGroupSummarizer'),
     dmControlBar: document.getElementById('dmControlBar'),
     webModeCtrlWrap: document.getElementById('webModeCtrlWrap'),
     selLiveWebMode: document.getElementById('selLiveWebMode'),
@@ -77,7 +89,40 @@
     atPopup: document.getElementById('atPopup'),
     msgInput: document.getElementById('msgInput'),
     btnSend: document.getElementById('btnSend'),
+    privacyBadge: document.getElementById('privacyBadge'),
   };
+
+  function getSendHintText() {
+    return state.sendKeyMode === 'ctrl_enter'
+      ? 'Ctrl+Enter 发送，Enter 换行'
+      : 'Enter 发送，Shift+Enter 换行';
+  }
+
+  function applyPreferences({ sendKeyMode, privacyMode } = {}) {
+    if (sendKeyMode !== undefined) {
+      state.sendKeyMode = sendKeyMode === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
+    }
+    if (privacyMode !== undefined) {
+      state.privacyMode = Boolean(privacyMode);
+    }
+    document.documentElement.classList.toggle('is-privacy-mode', state.privacyMode);
+    if (els.privacyBadge) els.privacyBadge.classList.toggle('hidden', !state.privacyMode);
+    if (els.btnSend) {
+      els.btnSend.title = state.sendKeyMode === 'ctrl_enter' ? '发送 (Ctrl+Enter)' : '发送 (Enter)';
+    }
+    const conv = activeConv();
+    if (conv && els.msgInput) {
+      if (conv.type === 'group') {
+        const leader = conv.leaderId ? state.agentsMap.get(conv.leaderId) : null;
+        els.msgInput.placeholder = leader
+          ? `输入消息交由 @${leader.name} 统筹分配，或点上方 @ 指定成员（${getSendHintText()}）`
+          : `输入消息，可 @ 指定成员协作（${getSendHintText()}）`;
+      } else {
+        const agent = state.agentsMap.get(conv.agentId);
+        els.msgInput.placeholder = `给 ${agent ? agent.name : 'AI'} 发消息（${getSendHintText()}）`;
+      }
+    }
+  }
 
   const attachmentsCtrl = initAttachments({
     inputEl: els.msgInput,
@@ -245,6 +290,63 @@
     });
   }
 
+  function syncGroupMaxHopsSelect(conv) {
+    if (!els.selGroupMaxHops || !conv) return;
+    const presets = [3, 5, 10, 20, 0];
+    const current = conv.maxHops === 0 ? 0 : (Number(conv.maxHops) || 3);
+    const opts = presets.includes(current)
+      ? presets
+      : [...presets.slice(0, -1), current, 0].sort((a, b) => {
+          if (a === 0) return 1;
+          if (b === 0) return -1;
+          return a - b;
+        });
+    els.selGroupMaxHops.innerHTML = opts
+      .map((n) => `<option value="${n}" ${n === current ? 'selected' : ''}>${n === 0 ? '无限' : String(n)}</option>`)
+      .join('');
+    els.selGroupMaxHops.value = String(current);
+  }
+
+  function renderCollabSection() {
+    const conv = activeConv();
+    if (window.CollabPanel && window.CollabPanel.renderCollabBar) {
+      window.CollabPanel.renderCollabBar(els.collabBarHost, conv, {
+        agentsMap: state.agentsMap,
+        onPreviewPath: (filePath) => {
+          if (window.PreviewDrawer && window.PreviewDrawer.openPreviewDrawer) {
+            window.PreviewDrawer.openPreviewDrawer({ convId: conv ? conv.id : '', filePath });
+          }
+        },
+        onConvRefresh: () => renderCollabSection(),
+      });
+    }
+  }
+
+  function renderGuardApprovals() {
+    if (window.GuardApprovalCard && window.GuardApprovalCard.renderApprovalTray) {
+      window.GuardApprovalCard.renderApprovalTray(els.guardApprovalTray, state.pendingApprovals, {
+        activeConvId: state.activeConvId || '',
+        onJumpConv: (cid) => {
+          if (cid && state.conversations.some((c) => c.id === cid)) selectConversation(cid);
+        },
+      });
+    }
+  }
+
+  function syncGroupSummarizerSelect(conv) {
+    if (!els.selGroupSummarizer || !conv || conv.type !== 'group') return;
+    const current = (conv.collab && conv.collab.summarizerId) || '';
+    const opts = [
+      '<option value="">不限</option>',
+      ...(conv.members || []).map((id) => {
+        const a = state.agentsMap.get(id);
+        return `<option value="${escapeHtml(id)}">${escapeHtml(a ? a.name : id)}</option>`;
+      }),
+    ];
+    els.selGroupSummarizer.innerHTML = opts.join('');
+    els.selGroupSummarizer.value = current && (conv.members || []).includes(current) ? current : '';
+  }
+
   function renderHeaderAndComposer() {
     const conv = activeConv();
     if (!conv) return;
@@ -267,6 +369,10 @@
 
       els.mentionBar.classList.remove('hidden');
       if (els.parallelToggleWrap) els.parallelToggleWrap.classList.remove('hidden');
+      if (els.relayRoundsWrap) els.relayRoundsWrap.classList.remove('hidden');
+      if (els.summarizerWrap) els.summarizerWrap.classList.remove('hidden');
+      syncGroupMaxHopsSelect(conv);
+      syncGroupSummarizerSelect(conv);
       els.dmControlBar.classList.add('hidden');
       const mentionAllBtn = `<button type="button" class="mention-pill mention-all-pill" data-mention="所有人">@所有人</button>`;
       const memberBtns = conv.members
@@ -274,9 +380,12 @@
           const a = state.agentsMap.get(id);
           if (!a) return '';
           const isLeader = conv.leaderId === id;
-          return `<button type="button" class="mention-pill" data-mention="${escapeHtml(a.name)}">
+          const h = (state.agentHealth && state.agentHealth[id]) || 'unchecked';
+          const hCls = h === 'ready' ? 'ok' : h === 'needs_auth' ? 'warn' : h === 'offline' ? 'off' : 'idle';
+          return `<button type="button" class="mention-pill" data-mention="${escapeHtml(a.name)}" data-agent-id="${escapeHtml(a.id)}">
             <img class="pill-icon" src="${escapeHtml(a.icon || '/icons/custom.svg')}" alt="${escapeHtml(a.name)}" />
             @${escapeHtml(a.name)}${isLeader ? ' · 组长' : ''}
+            <span class="pill-health-dot ${hCls}"></span>
           </button>`;
         })
         .join('');
@@ -292,8 +401,8 @@
       });
 
       els.msgInput.placeholder = leader
-        ? `输入消息交由 @${leader.name} 统筹分配，或点上方 @ 指定成员`
-        : '输入消息，可 @ 指定成员协作，Enter 发送';
+        ? `输入消息交由 @${leader.name} 统筹分配，或点上方 @ 指定成员（${getSendHintText()}）`
+        : `输入消息，可 @ 指定成员协作（${getSendHintText()}）`;
     } else {
       const agent = state.agentsMap.get(conv.agentId);
       els.headerAvatar.innerHTML = renderAgentIcon(agent, 36);
@@ -302,31 +411,107 @@
       els.chatSubtitle.textContent = agent ? agent.specialty || agent.quotaTag || '' : '';
       els.mentionBar.classList.add('hidden');
       if (els.parallelToggleWrap) els.parallelToggleWrap.classList.add('hidden');
+      if (els.relayRoundsWrap) els.relayRoundsWrap.classList.add('hidden');
+      if (els.summarizerWrap) els.summarizerWrap.classList.add('hidden');
       els.dmControlBar.classList.remove('hidden');
       loadDmCapabilities(agent, conv.workspaceDir);
-      els.msgInput.placeholder = `给 ${agent ? agent.name : 'AI'} 发消息（Enter 发送，Shift+Enter 换行）`;
+      els.msgInput.placeholder = `给 ${agent ? agent.name : 'AI'} 发消息（${getSendHintText()}）`;
     }
 
+    renderCollabSection();
+    renderGuardApprovals();
     renderRunningBanner();
+  }
+
+  function updateMentionBusyStates(conv, run) {
+    if (!conv || conv.type !== 'group' || !els.mentionPills) return;
+    const busySet = new Set(Array.isArray(run && run.activeAgentIds) ? run.activeAgentIds : []);
+    if (run && !busySet.size && run.currentAgentId) busySet.add(run.currentAgentId);
+    for (const [id, info] of Object.entries(state.activeAgents || {})) {
+      if (info && info.convId === conv.id) busySet.add(id);
+    }
+    const queuedCounts = (run && run.queuedCounts) || {};
+    els.mentionPills.querySelectorAll('.mention-pill[data-agent-id]').forEach((btn) => {
+      const id = btn.getAttribute('data-agent-id');
+      const isBusy = busySet.has(id);
+      const qCount = Number(queuedCounts[id] || 0);
+      btn.classList.toggle('is-busy', isBusy);
+      btn.classList.toggle('is-queued', !isBusy && qCount > 0);
+      if (isBusy) {
+        btn.title = qCount > 0 ? `正在干活（已排队 ${qCount} 条），@它将在完成后继续排队` : '正在干活，@它将在完成后排队执行';
+      } else if (qCount > 0) {
+        btn.title = `已排队 ${qCount} 条任务`;
+      } else {
+        btn.title = '空闲，@它可立即响应';
+      }
+    });
   }
 
   function renderRunningBanner() {
     const conv = activeConv();
     if (!conv) return;
     const run = state.running[conv.id];
+    els.btnSend.disabled = isSendingMsg;
+    updateMentionBusyStates(conv, run);
     if (!run) {
       els.runningBanner.classList.add('hidden');
-      els.btnSend.disabled = false;
+      els.btnStopRun.textContent = '停止';
       return;
     }
-    const ag = state.agentsMap.get(run.currentAgentId);
-    const agName = ag ? ag.name : run.currentAgentId;
-    els.runningText.textContent =
-      conv.type === 'group'
-        ? `正在调用本地【${agName}】处理中...（自动配合第 ${run.hop}/${run.maxHops} 棒）`
-        : `正在调用本地【${agName}】处理中...`;
+    const activeIds =
+      Array.isArray(run.activeAgentIds) && run.activeAgentIds.length > 0
+        ? run.activeAgentIds
+        : run.currentAgentId
+        ? [run.currentAgentId]
+        : [];
+    const queuedCounts = run.queuedCounts || {};
+    const queuedEntries = Object.entries(queuedCounts).filter(([, c]) => Number(c) > 0);
+
+    if (activeIds.length <= 1 && queuedEntries.length === 0) {
+      const agId = activeIds[0] || run.currentAgentId;
+      const ag = state.agentsMap.get(agId);
+      const agName = ag ? ag.name : agId || 'AI';
+      const hopLabel =
+        run.maxHops === 0
+          ? `第 ${run.hop || 1} 轮（无限）`
+          : `第 ${run.hop || 1}/${run.maxHops || 1} 轮`;
+      els.runningText.textContent =
+        conv.type === 'group'
+          ? `正在处理：${agName}（${hopLabel}）· 仍可直接 @空闲成员 发消息`
+          : `正在调用【${agName}】处理中... · 追发消息将自动排队`;
+      els.btnStopRun.textContent = '停止';
+    } else {
+      const activeChips = activeIds
+        .map((id) => {
+          const ag = state.agentsMap.get(id);
+          const name = ag ? ag.name : id;
+          return `<span class="running-chip"><span class="running-chip-dot"></span><span>${escapeHtml(name)}</span><button type="button" class="running-chip-stop" data-stop-agent="${escapeHtml(id)}" title="仅停止 ${escapeHtml(name)}">×</button></span>`;
+        })
+        .join('');
+      const queuedChips = queuedEntries
+        .map(([id, cnt]) => {
+          const ag = state.agentsMap.get(id);
+          const name = ag ? ag.name : id;
+          return `<span class="running-chip is-queued"><span>排队: ${escapeHtml(name)}${cnt > 1 ? ` ×${cnt}` : ''}</span><button type="button" class="running-chip-stop" data-stop-agent="${escapeHtml(id)}" title="取消 ${escapeHtml(name)} 的排队任务">×</button></span>`;
+        })
+        .join('');
+      els.runningText.innerHTML = `<span class="running-prefix">进行中</span>${activeChips}${queuedChips}`;
+      els.runningText.querySelectorAll('.running-chip-stop').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const agentId = btn.getAttribute('data-stop-agent');
+          if (!agentId) return;
+          btn.disabled = true;
+          try {
+            await api(`/api/conversations/${encodeURIComponent(conv.id)}/stop`, 'POST', { agentId });
+          } catch (err) {
+            btn.disabled = false;
+            alert(err.message);
+          }
+        });
+      });
+      els.btnStopRun.textContent = '全部停止';
+    }
     els.runningBanner.classList.remove('hidden');
-    els.btnSend.disabled = true;
   }
 
   function extractRelayTargetsForBubble(conv, msg) {
@@ -409,17 +594,39 @@
       ? renderMessageHtml(msg.text, allNames)
       : '<p style="color:var(--text-secondary)">正在思考...</p>';
 
+    const artifactsList = Array.isArray(msg.artifacts) ? msg.artifacts : [];
     const touchedHtml =
-      Array.isArray(msg.touchedFiles) && msg.touchedFiles.length > 0
-        ? `<div class="touched-files-row"><span>本次改动:</span>${msg.touchedFiles.map((f) => `<span class="file-chip">${escapeHtml(f)}</span>`).join('')}</div>`
+      artifactsList.length > 0
+        ? `<div class="touched-files-row"><span>产物:</span>${artifactsList
+            .map((a) => {
+              const sup = Boolean(a.supersededBy);
+              const approved = a.status === 'approved';
+              const label = `${a.relPath || a.name}`;
+              const targetPath = a.absPath || a.relPath || '';
+              return `<span class="artifact-chip-group">
+                <button type="button" class="file-chip is-clickable ${sup ? 'is-superseded' : ''} ${approved ? 'is-approved' : ''}" data-preview-path="${escapeHtml(targetPath)}" title="${sup ? '已有更新版本，点击仍可查看' : '点击在应用内预览'}"><span>${escapeHtml(label)}</span>${a.version ? `<span class="artifact-ver">v${a.version}</span>` : ''}${a.sha256_16 ? `<span class="artifact-hash">${escapeHtml(a.sha256_16.slice(0, 8))}</span>` : ''}${approved ? '<span class="artifact-approved">已批准</span>' : ''}${sup ? '<span class="artifact-sup">已替代</span>' : ''}</button>
+                ${!sup && !approved ? `<button type="button" class="artifact-micro-btn" data-approve-rel="${escapeHtml(a.relPath || a.name)}" data-approve-hash="${escapeHtml(a.sha256_16 || '')}" title="批准此版本为定稿">✓</button>` : ''}
+                ${!sup ? `<button type="button" class="artifact-micro-btn" data-bridge-path="${escapeHtml(targetPath)}" title="同步给当前会话网页版 AI">☁</button>` : ''}
+              </span>`;
+            })
+            .join('')}</div>`
+        : Array.isArray(msg.touchedFiles) && msg.touchedFiles.length > 0
+        ? `<div class="touched-files-row"><span>本次改动:</span>${msg.touchedFiles
+            .map((f) => `<button type="button" class="file-chip is-clickable" data-preview-path="${escapeHtml(f)}" title="点击在应用内预览">${escapeHtml(f)}</button>`)
+            .join('')}</div>`
         : '';
+
+    const execSummaryHtml = msg.execSummary
+      ? `<details class="exec-summary-details"><summary>查看执行摘要</summary><div class="exec-summary-body">${renderMessageHtml(msg.execSummary, allNames)}</div></details>`
+      : '';
 
     const savedImgsHtml =
       Array.isArray(msg.savedImages) && msg.savedImages.length > 0
         ? `<div class="saved-imgs-row">${msg.savedImages
             .map((im) => {
               const rel = typeof im === 'string' ? im : im.relPath;
-              const imgUrl = `/api/workspace-image?convId=${encodeURIComponent(conv.id)}&file=${encodeURIComponent(rel)}`;
+              const rawImgUrl = `/api/workspace-image?convId=${encodeURIComponent(conv.id)}&file=${encodeURIComponent(rel)}`;
+              const imgUrl = typeof window.withHubUiToken === 'function' ? window.withHubUiToken(rawImgUrl) : rawImgUrl;
               return `<a href="${imgUrl}" target="_blank" class="saved-img-link" title="已自动下载至 ${escapeHtml(rel)}"><img class="chat-saved-img" src="${imgUrl}" alt="${escapeHtml(rel)}" /></a>`;
             })
             .join('')}</div>`
@@ -430,7 +637,8 @@
         ? `<div class="saved-imgs-row">${msg.attachments
             .map((att) => {
               if (att.isImage && att.relPath) {
-                const imgUrl = `/api/workspace-image?convId=${encodeURIComponent(conv.id)}&file=${encodeURIComponent(att.relPath)}`;
+                const rawImgUrl = `/api/workspace-image?convId=${encodeURIComponent(conv.id)}&file=${encodeURIComponent(att.relPath)}`;
+                const imgUrl = typeof window.withHubUiToken === 'function' ? window.withHubUiToken(rawImgUrl) : rawImgUrl;
                 return `<a href="${imgUrl}" target="_blank" class="saved-img-link"><img class="chat-saved-img" src="${imgUrl}" alt="${escapeHtml(att.name)}" /></a>`;
               }
               return `<span class="file-chip">📎 ${escapeHtml(att.name || att.relPath || '附件')}</span>`;
@@ -438,13 +646,33 @@
             .join('')}</div>`
         : '';
 
-    const needsWbLogin =
+    const isAuthIssue =
+      msg.role === 'agent' &&
       msg.status === 'error' &&
-      msg.agentId === 'workbuddy' &&
-      /扫码登录|尚未登录|Authentication required/.test(msg.text || '');
-    const wbLoginHtml = needsWbLogin
-      ? `<div style="margin-top:8px"><button type="button" class="primary-btn btn-sm wb-login-inline-btn">一键微信扫码登录 WorkBuddy</button></div>`
-      : '';
+      (/登录|扫码|Cookie|过期|Authentication|401|403|未授权|Sign in/i.test(msg.text || '') ||
+        (msg.agentId && state.agentHealth && state.agentHealth[msg.agentId] === 'needs_auth'));
+
+    const actionBtns = [];
+    if (msg.role === 'agent' && msg.agentId && (msg.status === 'error' || msg.status === 'stopped')) {
+      actionBtns.push(
+        `<button type="button" class="msg-action-btn is-retry-primary" data-retry-msg="${escapeHtml(msg.id)}" title="只重跑这一个成员，不会重跑其他已完成的成员">↻ 仅重试此成员</button>`
+      );
+    } else if (msg.role === 'agent' && msg.agentId && msg.status === 'done') {
+      actionBtns.push(
+        `<button type="button" class="msg-action-btn" data-retry-msg="${escapeHtml(msg.id)}" title="仅重新生成该成员本轮回复">↻ 重试</button>`
+      );
+    }
+    if (isAuthIssue && msg.agentId) {
+      actionBtns.push(
+        `<button type="button" class="msg-action-btn is-auth-btn" data-reauth-agent="${escapeHtml(msg.agentId)}">🔑 刷新登录</button>`
+      );
+    }
+    if (conv.type === 'group' && msg.role === 'agent' && msg.status === 'done' && (msg.text || '').trim()) {
+      actionBtns.push(
+        `<button type="button" class="msg-action-btn" data-pin-decision="${escapeHtml(msg.id)}" title="将本条要点置顶为最高优先级拍板结论">📌 置顶为拍板</button>`
+      );
+    }
+    const msgActionsHtml = actionBtns.length > 0 ? `<div class="msg-actions-row">${actionBtns.join('')}</div>` : '';
 
     const relayTargets = extractRelayTargetsForBubble(conv, msg);
     const relayPreview =
@@ -466,8 +694,9 @@
         <div class="msg-bubble ${msg.status === 'error' ? 'error' : ''}">${displayHtml}</div>
         ${userAttsHtml}
         ${savedImgsHtml}
-        ${wbLoginHtml}
+        ${msgActionsHtml}
         ${relayHtml}
+        ${execSummaryHtml}
         ${touchedHtml}
         <div class="tool-hint ${msg.toolHint ? '' : 'hidden'}">${escapeHtml(msg.toolHint || '')}</div>
       </div>
@@ -497,20 +726,101 @@
         }
       });
     }
-    const wbBtn = row.querySelector('.wb-login-inline-btn');
-    if (wbBtn) {
-      wbBtn.addEventListener('click', async () => {
-        wbBtn.disabled = true;
-        wbBtn.textContent = '已唤起浏览器，请用微信扫码确认...';
+    const retryBtn = row.querySelector('[data-retry-msg]');
+    if (retryBtn) {
+      retryBtn.addEventListener('click', async () => {
+        retryBtn.disabled = true;
+        const orig = retryBtn.textContent;
+        retryBtn.textContent = '重试中…';
         try {
-          const res = await api('/api/agents/workbuddy/authenticate', 'POST', { methodId: 'internal' });
-          wbBtn.textContent = res.message || '登录成功！请重新发送消息';
+          await api(`/api/conversations/${encodeURIComponent(conv.id)}/messages/${encodeURIComponent(msg.id)}/retry`, 'POST', {});
         } catch (err) {
-          wbBtn.disabled = false;
-          wbBtn.textContent = `重试微信扫码登录（${String(err.message || '').slice(0, 32)}）`;
+          alert(err.message);
+        } finally {
+          setTimeout(() => {
+            retryBtn.disabled = false;
+            retryBtn.textContent = orig;
+          }, 1200);
         }
       });
     }
+    const reauthBtn = row.querySelector('[data-reauth-agent]');
+    if (reauthBtn) {
+      reauthBtn.addEventListener('click', async () => {
+        const aid = reauthBtn.getAttribute('data-reauth-agent');
+        reauthBtn.disabled = true;
+        const orig = reauthBtn.textContent;
+        reauthBtn.textContent = '正在唤起登录…';
+        try {
+          const res = await api(`/api/agents/${encodeURIComponent(aid)}/reauth`, 'POST', {});
+          reauthBtn.textContent = res.message ? String(res.message).slice(0, 26) : '已唤起登录';
+          if (res.kind === 'settings') {
+            openSettingsHub('agents');
+          }
+        } catch (err) {
+          reauthBtn.disabled = false;
+          reauthBtn.textContent = `重试登录（${String(err.message || '').slice(0, 24)}）`;
+        } finally {
+          setTimeout(() => {
+            if (reauthBtn.textContent !== orig) {
+              reauthBtn.disabled = false;
+            }
+          }, 4000);
+        }
+      });
+    }
+    const pinDecBtn = row.querySelector('[data-pin-decision]');
+    if (pinDecBtn) {
+      pinDecBtn.addEventListener('click', async () => {
+        const defaultLine = String(msg.text || '')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l && !/^#/.test(l)) || String(msg.text || '').slice(0, 80);
+        const text = prompt('确认要置顶为最高优先级拍板结论的内容：', defaultLine.slice(0, 180));
+        if (!text || !text.trim()) return;
+        try {
+          await api(`/api/conversations/${encodeURIComponent(conv.id)}/collab/decisions`, 'POST', {
+            text: text.trim(),
+            sourceMsgId: msg.id,
+          });
+        } catch (err) {
+          alert(err.message);
+        }
+      });
+    }
+    row.querySelectorAll('[data-approve-rel]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          await api(`/api/conversations/${encodeURIComponent(conv.id)}/artifacts/approve`, 'POST', {
+            relPath: btn.getAttribute('data-approve-rel'),
+            sha256_16: btn.getAttribute('data-approve-hash'),
+          });
+        } catch (err) {
+          btn.disabled = false;
+          alert(err.message);
+        }
+      });
+    });
+    row.querySelectorAll('[data-bridge-path]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        const orig = btn.textContent;
+        btn.textContent = '✓';
+        try {
+          await api(`/api/conversations/${encodeURIComponent(conv.id)}/bridge-files`, 'POST', {
+            filePath: btn.getAttribute('data-bridge-path'),
+          });
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          setTimeout(() => {
+            btn.disabled = false;
+            btn.textContent = orig;
+          }, 1200);
+        }
+      });
+    });
     return row;
   }
 
@@ -577,18 +887,19 @@
     }
 
     const allItemHtml = showAllItem
-      ? `<div class="at-popup-item" data-name="所有人"><div class="avatar-fallback" style="width:24px;height:24px;border-radius:6px;background:var(--accent);font-size:12px">全</div><span>@所有人</span></div>`
+      ? `<div class="at-popup-item is-active" data-name="所有人"><div class="avatar-fallback" style="width:24px;height:24px;border-radius:6px;background:var(--accent);font-size:12px">全</div><span>@所有人</span></div>`
       : '';
     els.atPopup.innerHTML =
       allItemHtml +
       candidates
         .map(
-          (a) => `<div class="at-popup-item" data-name="${escapeHtml(a.name)}">
+          (a, idx) => `<div class="at-popup-item ${!showAllItem && idx === 0 ? 'is-active' : ''}" data-name="${escapeHtml(a.name)}">
         ${renderAgentIcon(a, 24)}
         <span>@${escapeHtml(a.name)}</span>
       </div>`
         )
         .join('');
+    atSelectedIdx = 0;
     els.atPopup.classList.remove('hidden');
 
     els.atPopup.querySelectorAll('.at-popup-item').forEach((item) => {
@@ -596,28 +907,82 @@
     });
   });
 
+  if (els.messageStream) {
+    els.messageStream.addEventListener('click', (e) => {
+      const target = e.target.closest('[data-preview-path]');
+      if (!target) return;
+      const filePath = target.getAttribute('data-preview-path');
+      const conv = activeConv();
+      if (filePath && window.PreviewDrawer && window.PreviewDrawer.openPreviewDrawer) {
+        window.PreviewDrawer.openPreviewDrawer({ convId: conv ? conv.id : '', filePath });
+      }
+    });
+  }
+
   async function sendCurrentMessage() {
     const conv = activeConv();
-    if (!conv) return;
+    if (!conv || isSendingMsg) return;
     const text = els.msgInput.value.trim();
     const pendingAtts = attachmentsCtrl.getPending();
     if (!text && pendingAtts.length === 0) return;
-    if (state.running[conv.id]) return;
 
+    const payloadAtts = pendingAtts.map(({ previewUrl, ...rest }) => rest);
+    isSendingMsg = true;
+    els.btnSend.disabled = true;
     els.msgInput.value = '';
     els.msgInput.dispatchEvent(new Event('input'));
     attachmentsCtrl.clear();
     els.atPopup.classList.add('hidden');
     try {
-      await api(`/api/conversations/${encodeURIComponent(conv.id)}/messages`, 'POST', { text, attachments: pendingAtts });
+      await api(`/api/conversations/${encodeURIComponent(conv.id)}/messages`, 'POST', { text, attachments: payloadAtts });
     } catch (err) {
+      if (!els.msgInput.value.trim()) els.msgInput.value = text;
       alert(err.message);
+    } finally {
+      isSendingMsg = false;
+      els.btnSend.disabled = false;
     }
   }
 
   els.btnSend.addEventListener('click', sendCurrentMessage);
   els.msgInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    // Guard against IME composition confirm (Chinese/Japanese input method Enter)
+    if (e.isComposing || e.keyCode === 229) return;
+
+    // When @mention popup is open, Enter/Tab ONLY selects the highlighted member — never sends!
+    if (els.atPopup && !els.atPopup.classList.contains('hidden')) {
+      const items = [...els.atPopup.querySelectorAll('.at-popup-item')];
+      if (e.key === 'ArrowDown' && items.length) {
+        e.preventDefault();
+        atSelectedIdx = (atSelectedIdx + 1) % items.length;
+        items.forEach((el, i) => el.classList.toggle('is-active', i === atSelectedIdx));
+        return;
+      }
+      if (e.key === 'ArrowUp' && items.length) {
+        e.preventDefault();
+        atSelectedIdx = (atSelectedIdx - 1 + items.length) % items.length;
+        items.forEach((el, i) => el.classList.toggle('is-active', i === atSelectedIdx));
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && items.length) {
+        e.preventDefault();
+        const picked = items[atSelectedIdx] || items[0];
+        if (picked) insertMention(picked.getAttribute('data-name'));
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        els.atPopup.classList.add('hidden');
+        return;
+      }
+    }
+
+    if (state.sendKeyMode === 'ctrl_enter') {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        sendCurrentMessage();
+      }
+    } else if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       sendCurrentMessage();
     }
@@ -632,10 +997,17 @@
         getTheme: () => state.theme,
         getUnifiedRoot: () => state.unifiedRootDir,
         getGuardMode: () => state.workspaceGuardMode || 'guide',
+        getExtraReadOnlyDirs: () => state.extraReadOnlyDirs || [],
+        getSendKeyMode: () => state.sendKeyMode || 'enter',
+        getPrivacyMode: () => Boolean(state.privacyMode),
         getDefaultWorkspace: () => (activeConv() && activeConv().workspaceDir) || state.defaultWorkspace,
         onSetTheme: async (next) => {
           applyTheme(next);
           await api('/api/theme', 'POST', { theme: next });
+        },
+        onSetPreferences: async (patch) => {
+          const saved = await api('/api/preferences', 'POST', patch);
+          applyPreferences(saved);
         },
         onChanged: async () => {
           await refreshBootstrap();
@@ -684,6 +1056,25 @@
       if (!conv || conv.type !== 'group') return;
       conv.parallelMode = els.chkParallelMode.checked;
       await api(`/api/groups/${encodeURIComponent(conv.id)}/parallel`, 'POST', { parallelMode: conv.parallelMode });
+    });
+  }
+  if (els.selGroupMaxHops) {
+    els.selGroupMaxHops.addEventListener('change', async () => {
+      const conv = activeConv();
+      if (!conv || conv.type !== 'group') return;
+      const val = Number(els.selGroupMaxHops.value);
+      conv.maxHops = Number.isFinite(val) ? val : 3;
+      await api(`/api/groups/${encodeURIComponent(conv.id)}/max-hops`, 'POST', { maxHops: conv.maxHops });
+    });
+  }
+  if (els.selGroupSummarizer) {
+    els.selGroupSummarizer.addEventListener('change', async () => {
+      const conv = activeConv();
+      if (!conv || conv.type !== 'group') return;
+      const summarizerId = els.selGroupSummarizer.value || '';
+      if (!conv.collab) conv.collab = { charter: '', decisions: [], tasks: [], bridgedFiles: [], summarizerId: '' };
+      conv.collab.summarizerId = summarizerId;
+      await api(`/api/groups/${encodeURIComponent(conv.id)}/summarizer`, 'POST', { summarizerId });
     });
   }
   if (els.btnNewTopic) {
@@ -742,7 +1133,18 @@
                 if (patch.effort !== undefined) ag.defaultEffort = patch.effort;
                 if (patch.webMode !== undefined) ag.defaultWebMode = patch.webMode;
               }
-              await api(`/api/agents/${encodeURIComponent(agentId)}/settings`, 'POST', patch);
+              const res = await api(`/api/agents/${encodeURIComponent(agentId)}/settings`, 'POST', {
+                ...patch,
+                cwd: conv.workspaceDir,
+              });
+              if (res && res.agent && ag) {
+                if (res.agent.defaultModel !== undefined) ag.defaultModel = res.agent.defaultModel;
+                if (res.agent.defaultEffort !== undefined) ag.defaultEffort = res.agent.defaultEffort;
+              }
+              if (res && res.capabilities && !res.capabilities.error) {
+                state.capsCache[agentId] = res.capabilities;
+              }
+              return res;
             },
           });
         },
@@ -884,7 +1286,17 @@
     const model = els.selLiveModel.value;
     const ag = state.agentsMap.get(conv.agentId);
     if (ag) ag.defaultModel = model;
-    await api(`/api/agents/${encodeURIComponent(conv.agentId)}/settings`, 'POST', { model });
+    const res = await api(`/api/agents/${encodeURIComponent(conv.agentId)}/settings`, 'POST', {
+      model,
+      cwd: conv.workspaceDir,
+    });
+    if (res && res.agent && ag && res.agent.defaultEffort !== undefined) {
+      ag.defaultEffort = res.agent.defaultEffort;
+    }
+    if (res && res.capabilities && !res.capabilities.error) {
+      state.capsCache[conv.agentId] = res.capabilities;
+      if (ag) await loadDmCapabilities(ag, conv.workspaceDir);
+    }
   });
 
   els.selLiveEffort.addEventListener('change', async () => {
@@ -894,7 +1306,17 @@
     if (!effort) return;
     const ag = state.agentsMap.get(conv.agentId);
     if (ag) ag.defaultEffort = effort;
-    await api(`/api/agents/${encodeURIComponent(conv.agentId)}/settings`, 'POST', { effort });
+    const res = await api(`/api/agents/${encodeURIComponent(conv.agentId)}/settings`, 'POST', {
+      effort,
+      cwd: conv.workspaceDir,
+    });
+    if (res && res.agent && ag && res.agent.defaultEffort !== undefined) {
+      ag.defaultEffort = res.agent.defaultEffort;
+    }
+    if (res && res.capabilities && !res.capabilities.error) {
+      state.capsCache[conv.agentId] = res.capabilities;
+      if (ag) await loadDmCapabilities(ag, conv.workspaceDir);
+    }
   });
 
   els.btnStopRun.addEventListener('click', async () => {
@@ -932,6 +1354,20 @@
       refreshTopbarDock();
       renderSidebar();
     },
+    setMockRunning: (convId, runningObj) => {
+      if (!convId) return;
+      if (runningObj) state.running[convId] = runningObj;
+      else delete state.running[convId];
+      renderSidebar();
+      renderRunningBanner();
+    },
+    openPreview: (filePath) => {
+      const conv = activeConv();
+      if (window.PreviewDrawer && window.PreviewDrawer.openPreviewDrawer) {
+        return window.PreviewDrawer.openPreviewDrawer({ convId: conv ? conv.id : '', filePath });
+      }
+    },
+    setMockPrivacy: (enabled) => applyPreferences({ privacyMode: Boolean(enabled) }),
   };
 
   async function refreshBootstrap() {
@@ -942,6 +1378,9 @@
     state.conversations = boot.conversations || [];
     state.unifiedRootDir = boot.unifiedRootDir || '';
     state.workspaceGuardMode = boot.workspaceGuardMode === 'strict' ? 'strict' : 'guide';
+    state.extraReadOnlyDirs = Array.isArray(boot.extraReadOnlyDirs) ? boot.extraReadOnlyDirs : [];
+    state.pendingApprovals = Array.isArray(boot.pendingApprovals) ? boot.pendingApprovals : [];
+    applyPreferences({ sendKeyMode: boot.sendKeyMode, privacyMode: boot.privacyMode });
     state.defaultWorkspace = boot.defaultWorkspace || '';
     state.running = boot.running || {};
     state.activeAgents = (boot.status && boot.status.activeAgents) || {};
@@ -979,6 +1418,7 @@
       state.conversations = payload.conversations || state.conversations;
       if (payload.unifiedRootDir !== undefined) state.unifiedRootDir = payload.unifiedRootDir;
       if (payload.workspaceGuardMode !== undefined) state.workspaceGuardMode = payload.workspaceGuardMode;
+      if (Array.isArray(payload.extraReadOnlyDirs)) state.extraReadOnlyDirs = payload.extraReadOnlyDirs;
       if (!state.conversations.some((c) => c.id === state.activeConvId)) {
         state.activeConvId = state.conversations[0]?.id || null;
       }
@@ -1039,6 +1479,17 @@
       state.agentHealth = payload.health || {};
       refreshTopbarDock();
       renderSidebar();
+      const cur = activeConv();
+      if (cur && cur.type === 'group') {
+        els.mentionPills.querySelectorAll('.mention-pill[data-agent-id]').forEach((btn) => {
+          const aid = btn.getAttribute('data-agent-id');
+          const dot = btn.querySelector('.pill-health-dot');
+          if (!dot) return;
+          const h = (state.agentHealth && state.agentHealth[aid]) || 'unchecked';
+          dot.className = `pill-health-dot ${h === 'ready' ? 'ok' : h === 'needs_auth' ? 'warn' : h === 'offline' ? 'off' : 'idle'}`;
+        });
+        renderRunningBanner();
+      }
     });
 
     es.addEventListener('conv_state', (e) => {
@@ -1063,6 +1514,27 @@
         renderHeaderAndComposer();
         renderMessages(true);
       }
+    });
+
+    es.addEventListener('preferences_changed', (e) => {
+      const payload = safeJson(e.data);
+      if (payload) applyPreferences(payload);
+    });
+
+    es.addEventListener('guard_approval_pending', (e) => {
+      const info = safeJson(e.data);
+      if (!info || !info.id) return;
+      if (!state.pendingApprovals.some((a) => a.id === info.id)) {
+        state.pendingApprovals.push(info);
+      }
+      renderGuardApprovals();
+    });
+
+    es.addEventListener('guard_approval_resolved', (e) => {
+      const data = safeJson(e.data);
+      if (!data || !data.id) return;
+      state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== data.id);
+      renderGuardApprovals();
     });
 
     es.addEventListener('conv_deleted', (e) => {
@@ -1090,6 +1562,13 @@
       selectConversation(state.conversations[0].id);
     }
     connectEvents();
+    let lastFocusHealthCheck = 0;
+    window.addEventListener('focus', () => {
+      const now = Date.now();
+      if (now - lastFocusHealthCheck < 15000) return;
+      lastFocusHealthCheck = now;
+      api('/api/agents/health-check', 'POST', {}).catch(() => {});
+    });
     if (boot.onboardingDone === false && openOnboardingWizard) {
       openOnboardingWizard({
         defaultRoot: boot.unifiedRootDir || boot.defaultWorkspace || 'C:\\AIWorkspace',

@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const IGNORE_DIRS = new Set(['.git', 'node_modules', '.tmp', '__pycache__', '.venv', 'dist']);
+const IGNORE_DIRS = new Set(['.git', 'node_modules', '.tmp', '__pycache__', '.venv', 'dist', '_history']);
 
 function realpathSafe(targetPath) {
   let current = path.resolve(String(targetPath));
@@ -84,9 +84,28 @@ function buildIsolatedEnv(baseEnv, rootDir) {
 const WIN_PATH_RE = /(?:\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+(?:[\\/][^\\/:*?"<>|\r\n'"]+)*|[A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n'"]+(?:[\\/]|$))+)/g;
 const WRITE_HINT_RE = /\b(write|edit|delete|remove|unlink|mkdir|rmdir|move|rename|copy|create|save|patch|replace)\b|写入|删除|修改|移动|覆盖/i;
 const DESTRUCTIVE_CMD_RE = /\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|rm\s+-[a-z]*r|remove-item|del\s+(?:\/[a-z]\s+)*|erase\s+(?:\/[a-z]\s+)*|rmdir\s+\/s|rd\s+\/s|format\s+[a-z]:|reg\s+delete|unlink\b)/i;
-const WRITE_CMD_RE = /\b(set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|md\s|mv\s|cp\s|tee\s|xcopy\b|robocopy\b|certutil\b|reg\s+add|curl\s+.*(?:-o|--output)\b)\b|\b(?:node|python3?|py|powershell|pwsh|cmd(?:\.exe)?|bash|sh|wscript|cscript)\b(?!\s+(?:-v|--version|--help|-h)\b)|(?:^|\s)>{1,2}\s*(?!&|nul\b|\/dev\/null\b)\S+/i;
+const WRITE_CMD_RE = /(?<![.\w\\/-])(?:set-content|out-file|add-content|new-item|move-item|copy-item|rename-item|mkdir|xcopy|robocopy|certutil|reg\s+add|curl\s+.*(?:-o|--output))\b|(?<![.\w\\/-])(?:md|mv|cp|tee)(?=\s)|(?<![.\w-])(?:node|python3?|py|powershell|pwsh|cmd|bash|sh|wscript|cscript)(?:\.exe)?(?=\s|$)(?!\s+(?:-v|--version|--help|-h)\b)|(?:^|\s)>{1,2}\s*(?!&|nul\b|\/dev\/null\b)\S+/i;
 const READ_ONLY_KIND_RE = /^(read|search|list|find|fetch|think|grep|glob|view)$/i;
 const READ_ONLY_TITLE_RE = /\b(read|view|list|search|find|grep|glob|stat|inspect|show|get|fetch|cat|dir)\b|读取|查看|搜索|查找|浏览|列出/i;
+
+const SAFE_WRAPPER_RE = /^(?:(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\s+(?:-\w+\s+)*(?:-command|-c)\s+|cmd(?:\.exe)?\s+\/c\s+)/i;
+const SAFE_RO_BODY_RE = /^(?:dir|ls|type|cat|get-childitem|gci|get-content|gc|get-item|gi|test-path|select-string|sls|resolve-path|where(?:\.exe)?|findstr(?:\.exe)?)(?:\s|$)/i;
+const UNSAFE_SHELL_META_RE = /[;&|`]|>\s*\S|\$\(|<\s*\S|(?<![.\w\\/-])(?:set-content|out-file|add-content|new-item|remove-item|move-item|copy-item|rename-item|clear-content|invoke-expression|iex|invoke-webrequest|iwr|invoke-restmethod|irm|start-process|saps|curl|wget|certutil|reg\s+(?:add|delete)|del|erase|rm|rmdir|rd|mkdir|md|format|node|python3?|py|bash|sh|wscript|cscript)(?=\s|$)/i;
+
+/**
+ * 仅放行包裹在 powershell/pwsh/cmd /c 里的「单条纯只读查看命令」，
+ * 且严禁重定向、管道/分号拼接、子表达式与任何脚本解释器。
+ */
+function isSafeReadOnlyWrapperCommand(cmdText) {
+  const s = String(cmdText || '').trim();
+  if (!s) return false;
+  if (!SAFE_WRAPPER_RE.test(s)) return false;
+  const innerRaw = s.replace(SAFE_WRAPPER_RE, '').trim();
+  const inner = innerRaw.replace(/^["']|["']$/g, '').trim();
+  if (!inner) return false;
+  if (UNSAFE_SHELL_META_RE.test(inner)) return false;
+  return SAFE_RO_BODY_RE.test(inner);
+}
 
 function classifyShellCommand(text) {
   const s = String(text || '');
@@ -134,9 +153,9 @@ function extractCandidatePaths(obj, out = []) {
 /**
  * 在 ACP session/request_permission 阶段按用户所选守卫模式做边界保护。
  * - 'guide'（默认推荐）：引导产出到工作目录，允许自由读取与执行正常命令，仅拦截工作区外及根目录本身的破坏性删除。
- * - 'strict'：允许任意只读文件与只读命令，拦截工作区外的文件写入、修改与删除。
+ * - 'strict'：允许任意只读文件与只读命令，拦截工作区外的文件写入、修改与删除（extraReadOnlyDirs 仅对只读访问生效）。
  */
-function checkPermissionPayload(params, allowedRoot, guardMode = 'guide', cwd = '') {
+function checkPermissionPayload(params, allowedRoot, guardMode = 'guide', cwd = '', extraReadOnlyDirs = []) {
   if (!params || !allowedRoot) return { allowed: true };
   const mode = guardMode === 'strict' ? 'strict' : 'guide';
   const baseCwd = cwd && String(cwd).trim() ? path.resolve(String(cwd)) : path.resolve(String(allowedRoot));
@@ -151,22 +170,29 @@ function checkPermissionPayload(params, allowedRoot, guardMode = 'guide', cwd = 
       : title;
 
   const cmdClass = classifyShellCommand(cmdText);
+  const isSafeWrapperRo = isSafeReadOnlyWrapperCommand(
+    rawInput && typeof rawInput === 'object'
+      ? (rawInput.command || rawInput.CommandLine || rawInput.cmd || title || '')
+      : title
+  );
   const isDeleteTool = /\b(delete|remove|unlink|rmdir)\b|删除/i.test(label);
   const isWriteTool = WRITE_HINT_RE.test(label);
-
-  // Only allow declared read-only kinds when command classification itself is readonly
-  if (READ_ONLY_KIND_RE.test(kind) && cmdClass === 'readonly' && !isDeleteTool && !isWriteTool) {
-    return { allowed: true };
-  }
+  const opType =
+    cmdClass === 'destructive' || isDeleteTool
+      ? 'destructive'
+      : (cmdClass === 'write' && !isSafeWrapperRo) || isWriteTool
+      ? 'write'
+      : 'readonly';
 
   // In 'guide' mode: let AIs work freely! Only act as safety net against destructive deletes outside workspace.
   if (mode === 'guide') {
-    if (cmdClass !== 'destructive' && !isDeleteTool) return { allowed: true };
-  } else {
-    // In 'strict' mode: allow readonly tools & readonly commands; check write/delete ops
-    if (cmdClass === 'readonly' && !isWriteTool && !isDeleteTool) return { allowed: true };
-    if (!isWriteTool && !isDeleteTool && cmdClass === 'readonly' && READ_ONLY_TITLE_RE.test(title)) return { allowed: true };
+    if (opType !== 'destructive') return { allowed: true };
   }
+
+  const roDirs = Array.isArray(extraReadOnlyDirs)
+    ? extraReadOnlyDirs.map((d) => String(d || '').trim()).filter(Boolean)
+    : [];
+  const summary = String(title || cmdText || '').trim().slice(0, 160);
 
   const candidates = extractCandidatePaths([toolCall.locations, toolCall.rawInput, toolCall.title]);
   const explicitPaths = [];
@@ -209,12 +235,16 @@ function checkPermissionPayload(params, allowedRoot, guardMode = 'guide', cwd = 
 
   for (const p of checkList) {
     if (!/^(?:[A-Za-z]:[\\/]|\\\\)/.test(p)) continue;
+    const suggestedDir = path.extname(p) ? path.dirname(p) : p;
     // Block deleting the workspace root itself
-    if ((cmdClass === 'destructive' || isDeleteTool) && normPath(p) === rootNorm) {
-      return { allowed: false, blockedPath: p };
+    if (opType === 'destructive' && normPath(p) === rootNorm) {
+      return { allowed: false, blockedPath: p, opType, summary, suggestedDir };
     }
     if (!isInsideRoot(p, allowedRoot)) {
-      return { allowed: false, blockedPath: p };
+      if (opType === 'readonly' && roDirs.some((d) => isInsideRoot(p, d))) {
+        continue;
+      }
+      return { allowed: false, blockedPath: p, opType, summary, suggestedDir };
     }
   }
   return { allowed: true };
@@ -273,6 +303,7 @@ module.exports = {
   realpathSafe,
   resolveRootBoundary,
   buildIsolatedEnv,
+  isSafeReadOnlyWrapperCommand,
   classifyShellCommand,
   checkPermissionPayload,
   snapshotDirMtimes,

@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { normalizeMaxHops } = require('./store');
 
 /**
  * Pure declarative .hubmod.json workflow templates (NO executable code allowed).
@@ -89,7 +90,7 @@ function validateMod(raw) {
     name: name.slice(0, 40),
     description: String(raw.description || '').trim().slice(0, 200),
     parallelMode: Boolean(raw.parallelMode),
-    maxHops: Math.min(Math.max(Number(raw.maxHops) || 3, 1), 6),
+    maxHops: normalizeMaxHops(raw.maxHops, 3),
     slots: cleanSlots,
     groupRuleTemplate: String(raw.groupRuleTemplate || '').trim().slice(0, 600),
   };
@@ -151,7 +152,7 @@ function instantiateGroupFromMod({ mod, slotAssignments, customName, customSlots
     members,
     leaderId,
     groupRule: rule,
-    maxHops: Math.min(Math.max(Number(mod.maxHops) || 3, 1), 6),
+    maxHops: normalizeMaxHops(mod.maxHops, 3),
     parallelMode: parallelMode !== undefined ? Boolean(parallelMode) : Boolean(mod.parallelMode),
     workspaceDir,
   };

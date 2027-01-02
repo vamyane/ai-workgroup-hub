@@ -8,7 +8,7 @@
 
 ![多 AI 群聊协作演示](./docs/screenshots/demo.gif)
 
-> **直接下载（Windows 便携版，免装 Node.js）**：前往 [GitHub Releases 最新版](https://github.com/vamyane/ai-workgroup-hub/releases/latest) 下载 `AIWorkgroupHub-v2.7.1-win-x64.zip`（附 `SHA256SUMS.txt` 校验），解压后双击 `AI工作群.exe` 即可使用。
+> **直接下载（Windows 便携版，免装 Node.js）**：前往 [GitHub Releases 最新版](https://github.com/vamyane/ai-workgroup-hub/releases/latest) 下载 `AIWorkgroupHub-v2.9.0-win-x64.zip`（附 `SHA256SUMS.txt` 校验），解压后双击 `AI工作群.exe` 即可使用。
 
 ## 界面预览
 
@@ -20,7 +20,11 @@
 
 - **左列单聊 + 右侧群聊工作台**：默认初始化 1 个「全员工作群」与各成员独立单聊，支持左右拖拽调整侧栏宽度、右键改名 / 置顶 / 隐藏、以及浅色 / 深色主题切换。
 - **顶栏全员头像状态坞**：每位 AI 常驻一枚迷你状态头像（绿 = 已就绪 / 琥珀 = 待登录 / 灰 = 未运行或未连接），工作时高亮并显示旋转光环，点击直达对应会话。
-- **真 MCP 本机群聊频道**：为支持 ACP 的本机 AI 自动挂载内置 `workgroup-chat` MCP 工具（`list_group_members` / `read_group_messages` / `post_group_message`），允许 AI 主动读/发群消息并 `@其他成员` 接力；优先使用系统 Node.js，未安装时自动回退随软件自带的 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`），并在不支持的 CLI 上自动降级。
+- **真 MCP 本机群聊频道**：为支持 ACP 的本机 AI 自动挂载内置 `workgroup-chat` MCP 工具（`list_group_members` / `read_group_messages` / `post_group_message` / `list_tasks` / `claim_task` / `update_task_status`），支持 `progress` / `final` 消息分离、任务认领与 `@其他成员` 接力；优先使用系统 Node.js，未安装时自动回退随软件自带的 Electron 运行时（`ELECTRON_RUN_AS_NODE=1`），并在不支持的 CLI 上自动降级。
+- **协作板、任务认领与会签收口**：群内支持常驻「群公约」、置顶「已拍板结论」（按分段配额注入）、任务卡与单人认领锁，以及「唯一收口人」会签门禁和单气泡「仅重试此成员」。
+- **产物版本真源与内置预览抽屉**：自动追踪工作区产出文件的 SHA-256 指纹与版本号（旧版文本自动归档至 `_history/`，覆盖时标出替代关系）；支持侧边抽屉直接预览 Markdown/大纲、代码、图片、视频与沙箱 HTML，并支持基于实时磁盘指纹校验的「批准定稿」。
+- **本地→云端桥接与交互式守卫审批**：支持将工作区文件安全桥接发送给网页版 AI（自动阻断敏感配置目录）；目录守卫支持只读目录白名单与越界交互式审批卡（单次放行 / 加入只读白名单 / 拒绝），并内置隐私录屏遮罩模式。
+- **更流畅的群聊协作**：支持成员思考中随时插队补发消息与附件、GFM 渲染、`@补全` 防误发与 Enter / Ctrl+Enter 发送模式切换、同波次因果去重与 `[NO_ACTION]` 静默跳过、以及 ACP 模型与思考强度实时同步。
 - **清爽增量群聊上下文**：首次发言附带极简群头，后续轮次仅同步增量消息，避免冗长重复的模板文本。
 - **四通道统一接入**：支持 **ACP 双向流式**、**通用 CLI 单次命令**、**浏览器网页直连**、以及 **OpenAI 兼容 API / 本地量化模型**（Ollama、LM Studio 等）；API Key 通过系统 DPAPI (`safeStorage`) 加密保存在本机。
 - **自动扫描与原版图标提取**：首次启动自动探测本机已安装工具与本地模型服务，按需从 `.exe` / `.lnk` 提取原版图标，也支持自定义上传或抓取网站 Favicon。
@@ -28,7 +32,7 @@
 - **跨重启会话持久化**：支持 DSH `--session-id` 自动续接与失效自愈、ACP 客户端跨重启 `session/load` 恢复原会话、OpenAI 兼容 API / 本地模型多轮历史；中断当前任务仍保留记忆，「+ 新话题 / 清空聊天 / 切换目录」才新开上下文。
 - **可控多轮接力与一键唤醒**：定向派活支持并行/串行多轮自动接力（含 MCP 发言内 `@` 点名）与最大轮数保护；`@所有人` 齐答后自动在含 `@` 的回复下方提供「唤醒被 @ 成员接力」一键按钮；群聊首轮统一提示所有成员可用 `@成员名` 协作交接。
 - **产出导向目录守卫（启发式提醒）**：默认「引导产出」允许自由读取参考资料并引导产物落盘至工作区，仅对工作区外高危删除做权限提醒/拦截；也可在设置中切换为「严格权限提醒」（检查常见写操作、脚本解释器与越界路径，属于启发式权限保护而非操作系统级沙箱）。
-- **本机安全加固**：启动时自动将 `data/` 目录及敏感配置文件的 Windows ACL 收紧至当前用户、`SYSTEM` 与 `Administrators`；API Key 与外部总控 Token 使用系统 DPAPI (`safeStorage`) 加密落盘；内部接口强制校验每次启动随机生成的界面会话令牌与严格 CSP，Electron 渲染进程开启 `sandbox: true`。
+- **本机安全加固**：启动时自动将 `data/` 目录及敏感配置文件的 Windows ACL 收紧至当前用户、`SYSTEM` 与 `Administrators`；API Key 与外部总控 Token 使用系统 DPAPI (`safeStorage`) 加密落盘；内部接口（含工作区图片与文件预览）强制校验每次启动随机生成的界面会话令牌与严格 CSP，Electron 渲染进程开启 `sandbox: true`。
 - **外部总控 / MCP 服务器**：内置仅限本机（`127.0.0.1`）+ Bearer Token 鉴权的 Streamable HTTP MCP（`/mcp`）、便携 Stdio MCP（`server/external-mcp-server.js`）与本机 REST API（`/api/ext/*`），可让支持 MCP 或本机命令行的外部桌面 AI（如 Muse 桌面端、Claude、Cursor 等）直接指挥群聊派活并回收结果。
 - **实用办公细节**：支持图片粘贴/拖拽上传（超大图自动轻量压缩）、话题分割线与 Markdown 导出、API/订阅分口径用量统计与每日预算上限、以及纯声明式 `.hubmod.json` 团队协作模板（零可执行代码，安全导入导出）。
 - **自动最大上下文**：对于在 ACP 中暴露 `context_window` 的客户端（如 WorkBuddy 等），建立会话和切换模型后自动选用最大可用上下文窗口。
@@ -46,7 +50,7 @@
 
 ### 方式一：直接下载便携版（推荐）
 
-1. 打开 [Releases 页面](https://github.com/vamyane/ai-workgroup-hub/releases/latest)，下载 `AIWorkgroupHub-v2.7.1-win-x64.zip`（可选同时下载 `SHA256SUMS.txt` 校验完整性）。
+1. 打开 [Releases 页面](https://github.com/vamyane/ai-workgroup-hub/releases/latest)，下载 `AIWorkgroupHub-v2.9.0-win-x64.zip`（可选同时下载 `SHA256SUMS.txt` 校验完整性）。
 2. 解压到任意可写目录，双击 `AI工作群.exe` 启动（已内置运行时，**无需安装 Node.js**）。
 3. 首次启动会进入扫描向导，自动探测你电脑上已安装的 AI 工具与本地模型服务，勾选后即可进群。
 

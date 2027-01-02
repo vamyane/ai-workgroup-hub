@@ -8,7 +8,7 @@ const { buildIsolatedEnv, checkPermissionPayload } = require('./workspace-guard'
 const { fetchModels, runOpenAiTurn } = require('./openai-runner');
 const { runGeminiWebTurn, probeGeminiWebCapabilities } = require('./gemini-web-bridge');
 const { runWebChatTurn } = require('./web-chat-bridge');
-const { runDshTurn, getDshCapabilities, abortDshConversation, abortAllDsh, resetDshConversation, resetDshAgentSession, evictDshAgent } = require('./dsh-runner');
+const { runDshTurn, getDshCapabilities, abortDshAgent, abortDshConversation, abortAllDsh, resetDshConversation, resetDshAgentSession, evictDshAgent } = require('./dsh-runner');
 const { decryptSecret } = require('./secret-vault');
 
 const IDLE_TIMEOUT_MS = 20 * 60 * 1000;
@@ -155,6 +155,10 @@ class AcpSessionWorker {
       isGroup = false,
       mcpBridge = null,
       getGuardMode = null,
+      getExtraReadOnlyDirs = null,
+      addExtraReadOnlyDir = null,
+      requestApproval = null,
+      cancelApprovals = null,
       savedSessionId = '',
       cachedCapabilities = null,
       onSessionReady = null,
@@ -167,6 +171,10 @@ class AcpSessionWorker {
     this.isGroup = Boolean(isGroup);
     this.mcpBridge = mcpBridge;
     this.getGuardMode = getGuardMode || (() => 'guide');
+    this.getExtraReadOnlyDirs = getExtraReadOnlyDirs || (() => []);
+    this.addExtraReadOnlyDir = addExtraReadOnlyDir || null;
+    this.requestApproval = requestApproval || null;
+    this.cancelApprovals = cancelApprovals || null;
     this.savedSessionId = savedSessionId || '';
     this.cachedCapabilities = cachedCapabilities || null;
     this.onSessionReady = onSessionReady || null;
@@ -235,12 +243,16 @@ class AcpSessionWorker {
 
     const handleProcFailure = (rawMsg) => {
       if (myGen !== this._bootGen) return;
+      if (typeof this.cancelApprovals === 'function') {
+        try { this.cancelApprovals(); } catch (_e) {}
+      }
       const friendly = formatFriendlyAgentError(this.agent, rawMsg, this.stderrBuf);
       const err = new Error(friendly);
       const pendingList = [...this.pending.values()];
       this.pending.clear();
       const turn = this.activeTurn;
       this.activeTurn = null;
+      if (turn && turn.clearTimers) turn.clearTimers();
       this.proc = null;
       this.sessionId = null;
       this.readyPromise = null;
@@ -272,6 +284,7 @@ class AcpSessionWorker {
         },
         35000
       );
+      if (myGen !== this._bootGen) throw new Error('连接已关闭');
 
       const supportsLoad = Boolean(
         initRes &&
@@ -338,6 +351,7 @@ class AcpSessionWorker {
           this.resumedFromDisk = false;
           sessionRes = null;
         }
+        if (myGen !== this._bootGen) throw new Error('连接已关闭');
       }
 
       if (!this.sessionId) {
@@ -368,12 +382,15 @@ class AcpSessionWorker {
         this.sessionId = sessionRes && sessionRes.sessionId;
         this.resumedFromDisk = false;
       }
+      if (myGen !== this._bootGen) throw new Error('连接已关闭');
 
       if (!this.sessionId) {
         throw new Error(`${this.agent.name} 未返回有效的 ACP sessionId`);
       }
 
       const parsed = parseCapabilities(sessionRes);
+      const hasLiveModel = Boolean(parsed.currentModel);
+      const hasLiveEffort = Boolean(parsed.currentEffort);
       if (this.resumedFromDisk && parsed.models.length === 0 && this.cachedCapabilities) {
         this.capabilities = {
           ...this.cachedCapabilities,
@@ -401,11 +418,12 @@ class AcpSessionWorker {
         } catch (_e) {}
       }
 
-      // Apply configured default model & reasoning effort only when different from current
-      if (this.agent.defaultModel && this.agent.defaultModel !== this.capabilities.currentModel) {
-        await this.applyOption('model', this.agent.defaultModel);
+      // Apply configured default model & effort whenever live response lacked them OR differs from desired
+      if (this.agent.defaultModel && (!hasLiveModel || this.agent.defaultModel !== this.capabilities.currentModel)) {
+        await this.applyOption('model', this.agent.defaultModel, { reapplyEffort: false });
       }
-      if (this.agent.defaultEffort && this.agent.defaultEffort !== this.capabilities.currentEffort) {
+      // Check effort AFTER model switch (since switching model can reset effort on servers like Doubao ACP)
+      if (this.agent.defaultEffort && (!hasLiveEffort || this.agent.defaultEffort !== this.capabilities.currentEffort)) {
         await this.applyOption('effort', this.agent.defaultEffort);
       }
       // Automatically lock context window to maximum supported size (e.g., WorkBuddy 960K)
@@ -463,30 +481,78 @@ class AcpSessionWorker {
     return false;
   }
 
-  async applyOption(kind, value) {
+  _mergeConfigOptions(configOptions) {
+    if (!Array.isArray(configOptions) || configOptions.length === 0) return false;
+    const parsed = parseCapabilities({ configOptions });
+    const prev = this.capabilities || {};
+    this.capabilities = {
+      ...prev,
+      modelConfigId: parsed.modelConfigId || prev.modelConfigId || null,
+      models: parsed.models.length > 0 ? parsed.models : prev.models || [],
+      currentModel: parsed.currentModel || prev.currentModel || '',
+      // Always replace effort fields from authoritative configOptions (even when a model exposes no adjustable effort)
+      effortConfigId: parsed.effortConfigId || null,
+      efforts: parsed.efforts,
+      currentEffort: parsed.currentEffort || '',
+      contextConfigId: parsed.contextConfigId || prev.contextConfigId || null,
+      contextOptions: parsed.contextOptions.length > 0 ? parsed.contextOptions : prev.contextOptions || [],
+      maxContextValue: parsed.maxContextValue || prev.maxContextValue || '',
+      currentContext: parsed.currentContext || prev.currentContext || '',
+    };
+    return true;
+  }
+
+  async applyOption(kind, value, { reapplyEffort = false } = {}) {
     if (!value || !this.capabilities || !this.sessionId) return false;
     const configId = kind === 'model' ? this.capabilities.modelConfigId : this.capabilities.effortConfigId;
 
+    const afterModelSwitch = async () => {
+      await this._applyMaxContext();
+      if (reapplyEffort && this.agent.defaultEffort && this.capabilities.effortConfigId) {
+        const effList = this.capabilities.efforts || [];
+        const supported = effList.length === 0 || effList.some((e) => e.id === this.agent.defaultEffort);
+        if (supported && this.capabilities.currentEffort !== this.agent.defaultEffort) {
+          await this.applyOption('effort', this.agent.defaultEffort);
+        }
+      }
+    };
+
     if (configId) {
       try {
-        await this._rpc('session/set_config_option', { sessionId: this.sessionId, configId, value }, 8000);
-        if (kind === 'model') {
+        const res = await this._rpc('session/set_config_option', { sessionId: this.sessionId, configId, value }, 8000);
+        if (res && Array.isArray(res.configOptions) && res.configOptions.length > 0) {
+          this._mergeConfigOptions(res.configOptions);
+        } else if (kind === 'model') {
           this.capabilities.currentModel = value;
-          await this._applyMaxContext();
         } else {
           this.capabilities.currentEffort = value;
         }
+        if (kind === 'model') await afterModelSwitch();
         return true;
-      } catch (_e) {}
+      } catch (err) {
+        console.warn(
+          `[acp-pool] ${this.agent.name} applyOption(${kind}=${value}) failed:`,
+          err && err.message ? err.message : err
+        );
+      }
     }
 
     if (kind === 'model') {
       try {
-        await this._rpc('session/set_model', { sessionId: this.sessionId, modelId: value }, 8000);
-        this.capabilities.currentModel = value;
-        await this._applyMaxContext();
+        const res = await this._rpc('session/set_model', { sessionId: this.sessionId, modelId: value }, 8000);
+        if (res && Array.isArray(res.configOptions) && res.configOptions.length > 0) {
+          this._mergeConfigOptions(res.configOptions);
+        } else {
+          this.capabilities.currentModel = value;
+        }
+        await afterModelSwitch();
         return true;
-      } catch (_e) {}
+      } catch (err) {
+        console.warn(
+          `[acp-pool] ${this.agent.name} set_model(${value}) failed:`,
+          err && err.message ? err.message : err
+        );
+      }
     }
     return false;
   }
@@ -554,39 +620,20 @@ class AcpSessionWorker {
         continue;
       }
 
-      // 1. Permission request with Workspace Boundary Guard (guide vs strict)
+      // 1. Permission request with Workspace Boundary Guard (guide vs strict + optional approval card)
       if (msg.id !== undefined && msg.method === 'session/request_permission') {
-        if (this.activeTurn && this.activeTurn.touch) this.activeTurn.touch();
-        const guardMode = typeof this.getGuardMode === 'function' ? this.getGuardMode() : 'guide';
-        const check = checkPermissionPayload(msg.params, this.allowedRoot, guardMode, this.cwd);
-        const options = (msg.params && msg.params.options) || [];
-        let reply;
-        if (!check.allowed) {
-          const rejectOpt = options.find((o) => o.kind === 'reject_once' || o.kind === 'reject_always');
-          reply = rejectOpt
-            ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
-            : { outcome: { outcome: 'cancelled' } };
-          if (this.activeTurn && this.activeTurn.onBlocked) {
-            this.activeTurn.onBlocked(check.blockedPath);
-          }
-        } else {
-          const chosen =
-            options.find((o) => o.kind === 'allow_always') ||
-            options.find((o) => o.kind === 'allow_once') ||
-            options[0];
-          reply = chosen
-            ? { outcome: { outcome: 'selected', optionId: chosen.optionId } }
-            : { outcome: { outcome: 'cancelled' } };
-        }
-        if (this.proc && this.proc.stdin.writable) {
-          this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: reply }) + '\n');
-        }
+        this._handlePermissionRequest(msg);
         continue;
       }
 
-      // 2. Streaming notifications
-      if (msg.method === 'session/update' && msg.params && msg.params.update && this.activeTurn) {
+      // 2. Streaming & live config notifications
+      if (msg.method === 'session/update' && msg.params && msg.params.update) {
         const u = msg.params.update;
+        if (u.sessionUpdate === 'config_option_update' && Array.isArray(u.configOptions)) {
+          this._mergeConfigOptions(u.configOptions);
+          continue;
+        }
+        if (!this.activeTurn) continue;
         // Update _inToolCall BEFORE calling touch() so the very first tool_call gets the 12-min tool grace
         if (u.sessionUpdate === 'agent_message_chunk' && u.content && typeof u.content.text === 'string') {
           this._inToolCall = false;
@@ -624,6 +671,92 @@ class AcpSessionWorker {
     }
   }
 
+  _writePermissionReply(msgId, reply) {
+    if (this.proc && this.proc.stdin && this.proc.stdin.writable) {
+      try {
+        this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msgId, result: reply }) + '\n');
+      } catch (_e) {}
+    }
+  }
+
+  _handlePermissionRequest(msg) {
+    const turn = this.activeTurn;
+    if (turn && turn.touch) turn.touch();
+    const guardMode = typeof this.getGuardMode === 'function' ? this.getGuardMode() : 'guide';
+    const extraRo = typeof this.getExtraReadOnlyDirs === 'function' ? this.getExtraReadOnlyDirs() : [];
+    const check = checkPermissionPayload(msg.params, this.allowedRoot, guardMode, this.cwd, extraRo);
+    const options = (msg.params && msg.params.options) || [];
+
+    if (check.allowed) {
+      // Prefer allow_once so ACP runtimes do not permanently auto-approve tools across later out-of-workspace paths
+      const chosen =
+        options.find((o) => o.kind === 'allow_once') ||
+        options.find((o) => o.kind === 'allow_always') ||
+        options[0];
+      const reply = chosen
+        ? { outcome: { outcome: 'selected', optionId: chosen.optionId } }
+        : { outcome: { outcome: 'cancelled' } };
+      this._writePermissionReply(msg.id, reply);
+      return;
+    }
+
+    const rejectWithNotice = () => {
+      const rejectOpt = options.find((o) => o.kind === 'reject_once' || o.kind === 'reject_always');
+      const reply = rejectOpt
+        ? { outcome: { outcome: 'selected', optionId: rejectOpt.optionId } }
+        : { outcome: { outcome: 'cancelled' } };
+      this._writePermissionReply(msg.id, reply);
+      if (this.activeTurn && this.activeTurn.onBlocked) {
+        this.activeTurn.onBlocked(check.blockedPath);
+      }
+    };
+
+    if (typeof this.requestApproval !== 'function') {
+      rejectWithNotice();
+      return;
+    }
+
+    // Pause inactivity pressure while waiting for the user's approval decision
+    this._inToolCall = true;
+    if (turn && turn.touch) turn.touch();
+
+    Promise.resolve(
+      this.requestApproval({
+        convId: this.convId,
+        agentId: this.agent.id,
+        agentName: this.agent.name,
+        blockedPath: check.blockedPath,
+        suggestedDir: check.suggestedDir || '',
+        opType: check.opType || 'write',
+        summary: check.summary || '',
+      })
+    )
+      .then((res) => {
+        if (this.activeTurn && this.activeTurn.touch) this.activeTurn.touch();
+        const decision = res && res.decision;
+        if (decision === 'allow_once' || decision === 'allow_readonly_dir') {
+          if (decision === 'allow_readonly_dir' && check.suggestedDir && typeof this.addExtraReadOnlyDir === 'function') {
+            try {
+              this.addExtraReadOnlyDir(check.suggestedDir);
+            } catch (_e) {}
+          }
+          // Security invariant: NEVER grant or fall back to allow_always for an ad-hoc guard override
+          const allowOnceOpt =
+            options.find((o) => o.kind === 'allow_once') ||
+            options.find((o) => o.kind && !/allow_always|reject/i.test(o.kind));
+          const reply = allowOnceOpt
+            ? { outcome: { outcome: 'selected', optionId: allowOnceOpt.optionId } }
+            : { outcome: { outcome: 'cancelled' } };
+          this._writePermissionReply(msg.id, reply);
+        } else {
+          rejectWithNotice();
+        }
+      })
+      .catch(() => {
+        rejectWithNotice();
+      });
+  }
+
   async prompt(text, { onChunk, onTool, onBlocked, inactivityTimeoutMs, maxTotalTimeoutMs } = {}) {
     await this.ensureReady();
     this._touchIdle();
@@ -652,6 +785,9 @@ class AcpSessionWorker {
         if (settled) return;
         settled = true;
         clearTimers();
+        if (typeof this.cancelApprovals === 'function') {
+          try { this.cancelApprovals(); } catch (_e) {}
+        }
         const errMsg = formatFriendlyAgentError(this.agent, `${this.agent.name} 响应超时 (${reason})`, this.stderrBuf);
         const err = new Error(errMsg);
         // Detach the timed-out process immediately so a follow-up turn spawns cleanly and is never killed by a stale timer
@@ -764,6 +900,9 @@ class AcpSessionWorker {
   }
 
   dispose(reason = '任务已停止或连接已关闭') {
+    if (typeof this.cancelApprovals === 'function') {
+      try { this.cancelApprovals(); } catch (_e) {}
+    }
     const turn = this.activeTurn;
     this.activeTurn = null;
     if (turn && turn.clearTimers) {
@@ -782,7 +921,8 @@ class AcpSessionWorker {
       try {
         this.proc.kill();
         if (process.platform === 'win32' && pid) {
-          spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true });
+          const k = spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          k.on('error', () => {});
         }
       } catch (_e) {}
       this.proc = null;
@@ -810,12 +950,29 @@ function stripAnsi(str) {
 }
 
 class RunnerPool {
-  constructor(agentsMap, dataDir, { browserRegistry, onActivity, getGuardMode, sessionStore } = {}) {
+  constructor(
+    agentsMap,
+    dataDir,
+    {
+      browserRegistry,
+      onActivity,
+      getGuardMode,
+      getExtraReadOnlyDirs,
+      addExtraReadOnlyDir,
+      requestApproval,
+      guardApprovals,
+      sessionStore,
+    } = {}
+  ) {
     this.agentsMap = agentsMap;
     this.dataDir = dataDir || process.env.AI_HUB_DATA_DIR || require('path').join(__dirname, '..', 'data');
     this.browserRegistry = browserRegistry || null;
     this.onActivity = onActivity || null;
     this.getGuardMode = getGuardMode || (() => 'guide');
+    this.getExtraReadOnlyDirs = getExtraReadOnlyDirs || (() => []);
+    this.addExtraReadOnlyDir = addExtraReadOnlyDir || null;
+    this.requestApproval = requestApproval || null;
+    this.guardApprovals = guardApprovals || null;
     this.sessionStore = sessionStore || null;
     this.workers = new Map();
     this.activeClis = new Map();
@@ -892,24 +1049,71 @@ class RunnerPool {
     return `${convId}::${agentId}::${cwd}`;
   }
 
-  async applyLiveSetting(agentId, { model, effort, webMode }) {
+  async applyLiveSetting(agentId, { model, effort, webMode, cwd } = {}) {
     const agent = this.agentsMap.get(agentId);
     if (agent) {
       if (model !== undefined) agent.defaultModel = model;
       if (effort !== undefined) agent.defaultEffort = effort;
       if (webMode !== undefined) agent.defaultWebMode = webMode;
     }
+
+    let latestCaps = null;
+    let appliedToWorker = false;
     for (const [key, worker] of this.workers.entries()) {
       if (key.includes(`::${agentId}::`) && worker.sessionId) {
-        if (model !== undefined) await worker.applyOption('model', model);
-        if (effort !== undefined) await worker.applyOption('effort', effort);
+        appliedToWorker = true;
+        if (model !== undefined) {
+          await worker.applyOption('model', model, { reapplyEffort: effort === undefined });
+        }
+        if (effort !== undefined) {
+          await worker.applyOption('effort', effort);
+        }
+        if (worker.capabilities) {
+          latestCaps = { mode: 'acp', ...worker.capabilities };
+        }
       }
     }
-    const cached = this.capCache.get(agentId);
-    if (cached) {
-      if (model !== undefined) cached.currentModel = model;
-      if (effort !== undefined) cached.currentEffort = effort;
+
+    if (agent && agent.mode === 'acp' && !appliedToWorker && model !== undefined) {
+      this.capCache.delete(agentId);
+      const probed = await this.probeCapabilities(agentId, cwd);
+      if (probed && !probed.error) latestCaps = probed;
     }
+
+    if (latestCaps) {
+      this.capCache.set(agentId, latestCaps);
+      if (agent) {
+        if (latestCaps.efforts && latestCaps.efforts.length === 0 && model !== undefined) {
+          agent.defaultEffort = '';
+        } else if (
+          latestCaps.currentEffort &&
+          agent.defaultEffort &&
+          latestCaps.efforts &&
+          latestCaps.efforts.length > 0 &&
+          !latestCaps.efforts.some((e) => e.id === agent.defaultEffort)
+        ) {
+          agent.defaultEffort = latestCaps.currentEffort;
+        } else if (
+          effort !== undefined &&
+          latestCaps.currentEffort &&
+          latestCaps.currentEffort !== effort
+        ) {
+          agent.defaultEffort = latestCaps.currentEffort;
+        }
+      }
+    } else if (!agent || agent.mode !== 'acp') {
+      const cached = this.capCache.get(agentId);
+      if (cached) {
+        if (model !== undefined) cached.currentModel = model;
+        if (effort !== undefined) cached.currentEffort = effort;
+      }
+    }
+
+    return {
+      capabilities: latestCaps || this.capCache.get(agentId) || null,
+      effectiveModel: agent ? agent.defaultModel : model,
+      effectiveEffort: agent ? agent.defaultEffort : effort,
+    };
   }
 
   async probeCapabilities(agentId, cwd) {
@@ -1072,6 +1276,7 @@ class RunnerPool {
         const webMode = agent.defaultWebMode === 'task' ? 'task' : agent.defaultEffort === 'task' ? 'task' : 'chat';
         const thinkingLevel = webMode !== 'task' && ['low', 'medium', 'high'].includes(agent.defaultEffort) ? agent.defaultEffort : '';
         const res = await runGeminiWebTurn({
+          convId,
           dataDir: this.dataDir,
           cwd,
           browserRegistry: this.browserRegistry,
@@ -1182,6 +1387,14 @@ class RunnerPool {
         isGroup,
         mcpBridge: this.mcpBridge,
         getGuardMode: this.getGuardMode,
+        getExtraReadOnlyDirs: this.getExtraReadOnlyDirs,
+        addExtraReadOnlyDir: this.addExtraReadOnlyDir,
+        requestApproval: this.requestApproval,
+        cancelApprovals: () => {
+          if (this.guardApprovals && typeof this.guardApprovals.cancelForAgent === 'function') {
+            this.guardApprovals.cancelForAgent(convId, agentId);
+          }
+        },
         savedSessionId,
         cachedCapabilities: this.capCache.get(agentId) || null,
         onSessionReady: (sid) => {
@@ -1272,7 +1485,43 @@ class RunnerPool {
     });
   }
 
+  abortAgentTurn(convId, agentId) {
+    if (this.guardApprovals && typeof this.guardApprovals.cancelForAgent === 'function') {
+      this.guardApprovals.cancelForAgent(convId, agentId);
+    }
+    abortDshAgent(convId, agentId);
+    for (const [key, worker] of this.workers.entries()) {
+      if (key.startsWith(`${convId}::${agentId}::`) && worker.activeTurn) {
+        worker.dispose();
+        this.workers.delete(key);
+      }
+    }
+    const agentKey = `${convId}::${agentId}`;
+    const proc = this.activeClis.get(agentKey);
+    if (proc) {
+      try {
+        if (proc.pid && process.platform === 'win32') {
+          const k = spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          k.on('error', () => {});
+        } else {
+          proc.kill();
+        }
+      } catch (_e) {}
+      this.activeClis.delete(agentKey);
+    }
+    const ctrl = this.activeAborts.get(agentKey);
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch (_e) {}
+      this.activeAborts.delete(agentKey);
+    }
+  }
+
   abortConversationTurns(convId) {
+    if (this.guardApprovals && typeof this.guardApprovals.cancelForConv === 'function') {
+      this.guardApprovals.cancelForConv(convId);
+    }
     abortDshConversation(convId);
     for (const [key, worker] of this.workers.entries()) {
       // Only tear down ACP workers currently executing a turn; keep idle workers & persisted sessions intact
@@ -1284,7 +1533,10 @@ class RunnerPool {
     for (const [key, proc] of this.activeClis.entries()) {
       if (key.startsWith(`${convId}::`)) {
         try {
-          if (proc.pid) spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
+          if (proc.pid) {
+            const k = spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+            k.on('error', () => {});
+          }
         } catch (_e) {}
         this.activeClis.delete(key);
       }
@@ -1310,7 +1562,10 @@ class RunnerPool {
     for (const [key, proc] of this.activeClis.entries()) {
       if (key.startsWith(`${convId}::`)) {
         try {
-          if (proc.pid) spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
+          if (proc.pid) {
+            const k = spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+            k.on('error', () => {});
+          }
         } catch (_e) {}
         this.activeClis.delete(key);
       }
@@ -1325,6 +1580,9 @@ class RunnerPool {
     }
     for (const key of [...this.webPrimedThisRun]) {
       if (key.startsWith(`${convId}::`)) this.webPrimedThisRun.delete(key);
+    }
+    if (this.browserRegistry && typeof this.browserRegistry.releaseConvTab === 'function') {
+      this.browserRegistry.releaseConvTab('gemini', convId);
     }
     if (this.sessionStore && typeof this.sessionStore.clearConversation === 'function') {
       this.sessionStore.clearConversation(convId);
@@ -1344,7 +1602,7 @@ class RunnerPool {
       : [...(agent.args || [])];
 
     const extraEnv =
-      agent.id === 'workbuddy'
+      agent.mode === 'acp' && /codebuddy/i.test(String(agent.command || ''))
         ? {
             CODEBUDDY_FORCE_LITE_WB_BUNDLE: '1',
             CODEBUDDY_DISABLE_CHILD_PROCESS_CONTAINMENT: '1',
@@ -1483,7 +1741,138 @@ class RunnerPool {
     }
   }
 
+  async reauthAgent(agentId, cwd) {
+    const agent = this.agentsMap.get(agentId);
+    if (!agent) throw new Error(`未找到 AI: ${agentId}`);
+
+    if (agent.mode === 'gemini-web' || agent.mode === 'web-bridge') {
+      if (!this.browserRegistry) {
+        throw new Error('浏览器桥接尚未就绪');
+      }
+      const isGemini = agent.mode === 'gemini-web';
+      const targetUrl = isGemini ? 'https://gemini.google.com/app' : String(agent.webUrl || agent.baseUrl || '');
+      if (!targetUrl) {
+        return { ok: true, kind: 'settings', message: '请在「设置 → AI 成员」核对网页地址与登录状态。' };
+      }
+      let urlPattern;
+      try {
+        const host = new URL(targetUrl).hostname.replace(/\./g, '\\.');
+        urlPattern = isGemini ? /gemini\.google\.com/i : new RegExp(host, 'i');
+      } catch (_e) {
+        urlPattern = isGemini ? /gemini\.google\.com/i : /.*/;
+      }
+      const { port, tab } = await this.browserRegistry.ensureTabForUrl(
+        isGemini ? 'gemini' : agent.id,
+        targetUrl,
+        urlPattern,
+        null
+      );
+      if (typeof this.browserRegistry.setBrowserWindowVisible === 'function') {
+        await this.browserRegistry.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
+      }
+      for (const k of [...this.webPrimedThisRun]) {
+        if (k.endsWith(`::${agentId}`)) this.webPrimedThisRun.delete(k);
+      }
+      this.agentHealth.set(agentId, 'needs_auth');
+      this._emitActivity();
+      return {
+        ok: true,
+        kind: 'web',
+        message: `已在浏览器弹出「${agent.name}」登录窗口，登录完成后点击「重试」即可。`,
+      };
+    }
+
+    if (agent.mode === 'acp') {
+      const res = await this.authenticateAgent(agentId, 'internal', cwd);
+      this.agentHealth.set(agentId, 'ready');
+      this._emitActivity();
+      return { ...res, kind: 'acp' };
+    }
+
+    return {
+      ok: true,
+      kind: 'settings',
+      message: '请在「设置 → AI 成员」核对 API 密钥或本地登录状态。',
+    };
+  }
+
+  async probeWebHealthPassive() {
+    let changed = false;
+    for (const [id, agent] of this.agentsMap.entries()) {
+      if (!agent) continue;
+      if (agent.mode === 'acp') {
+        let hasLiveWorker = false;
+        for (const [k, w] of this.workers.entries()) {
+          if (k.includes(`::${id}::`) && w && w.sessionId && w.proc) {
+            hasLiveWorker = true;
+            break;
+          }
+        }
+        if (hasLiveWorker) {
+          if (this.agentHealth.get(id) !== 'ready') {
+            this.agentHealth.set(id, 'ready');
+            changed = true;
+          }
+        } else if (this.agentHealth.get(id) === 'ready') {
+          this.agentHealth.set(id, 'unchecked');
+          changed = true;
+        }
+        continue;
+      }
+      if (agent.mode !== 'gemini-web' && agent.mode !== 'web-bridge') continue;
+      if (!this.browserRegistry || typeof this.browserRegistry.isPortAlive !== 'function') continue;
+      const browser =
+        typeof this.browserRegistry.resolveBrowserForAgent === 'function'
+          ? this.browserRegistry.resolveBrowserForAgent(agent.mode === 'gemini-web' ? 'gemini' : agent.id)
+          : null;
+      if (!browser || !browser.port) {
+        if (this.agentHealth.get(id) === 'ready') {
+          this.agentHealth.set(id, 'unchecked');
+          changed = true;
+        }
+        continue;
+      }
+      const tabs = await this.browserRegistry.isPortAlive(browser.port).catch(() => null);
+      if (!Array.isArray(tabs)) {
+        if (this.agentHealth.get(id) === 'ready') {
+          this.agentHealth.set(id, 'unchecked');
+          changed = true;
+        }
+        continue;
+      }
+      let matchRe = /gemini\.google\.com/i;
+      if (agent.mode === 'web-bridge') {
+        const rawUrl = String(agent.webUrl || agent.baseUrl || '');
+        try {
+          matchRe = new RegExp(new URL(rawUrl).hostname.replace(/\./g, '\\.'), 'i');
+        } catch (_e) {
+          continue;
+        }
+      }
+      const hits = tabs.filter((t) => t && t.type === 'page' && matchRe.test(String(t.url || '')));
+      if (hits.length === 0) {
+        if (this.agentHealth.get(id) === 'ready') {
+          this.agentHealth.set(id, 'unchecked');
+          changed = true;
+        }
+        continue;
+      }
+      const hasLoginPage = hits.some((t) =>
+        /signin|accounts\.google|login|passport|登录|Sign in/i.test(`${t.url || ''} ${t.title || ''}`)
+      );
+      const next = hasLoginPage ? 'needs_auth' : 'ready';
+      if (this.agentHealth.get(id) !== next) {
+        this.agentHealth.set(id, next);
+        changed = true;
+      }
+    }
+    if (changed) this._emitActivity();
+  }
+
   disposeAll() {
+    if (this.guardApprovals && typeof this.guardApprovals.dispose === 'function') {
+      this.guardApprovals.dispose();
+    }
     try {
       abortAllDsh();
     } catch (_e) {}
@@ -1496,7 +1885,8 @@ class RunnerPool {
     for (const [, proc] of this.activeClis.entries()) {
       try {
         if (proc.pid && process.platform === 'win32') {
-          spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true });
+          const k = spawn('taskkill.exe', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          k.on('error', () => {});
         } else {
           proc.kill();
         }
@@ -1518,4 +1908,4 @@ class RunnerPool {
   }
 }
 
-module.exports = { RunnerPool };
+module.exports = { RunnerPool, AcpSessionWorker };

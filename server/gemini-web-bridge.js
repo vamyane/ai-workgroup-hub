@@ -117,12 +117,53 @@ if ($progId) {
   return findFallbackChromium();
 }
 
-let geminiQueue = Promise.resolve();
-let geminiTurnInFlight = false;
-function withGeminiLock(fn) {
-  const next = geminiQueue.then(() => fn(), () => fn());
-  geminiQueue = next.catch(() => {});
+let geminiInputQueue = Promise.resolve();
+let geminiTurnsInFlight = 0;
+function withGeminiInputLock(fn) {
+  const next = geminiInputQueue.then(() => fn(), () => fn());
+  geminiInputQueue = next.catch(() => {});
   return next;
+}
+
+const FIND_SEND_BUTTON_JS = `(() => {
+  const candidates = [...document.querySelectorAll('gem-icon-button.send-button button, button.send-button, button[aria-label*="发送"], button[aria-label*="Send" i], button[aria-label*="提交"], button.submit')];
+  return candidates.find((b) => {
+    if (!b || b.offsetParent === null) return false;
+    if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
+    const aria = b.getAttribute('aria-label') || '';
+    if (/stop|停止|取消/i.test(aria)) return false;
+    if (/\\bstop\\b/i.test(String(b.className || ''))) return false;
+    const host = typeof b.closest === 'function' ? b.closest('gem-icon-button') : null;
+    if (host && /\\bstop\\b/i.test(String(host.className || ''))) return false;
+    if (typeof b.querySelector === 'function' && b.querySelector('mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"], [class*="stop-icon"]')) return false;
+    return true;
+  }) || null;
+})()`;
+
+const IS_GENERATING_JS = `(() => {
+  const els = document.querySelectorAll('mat-icon[fonticon="stop"], mat-icon[data-mat-icon-name="stop"], gem-icon-button.send-button.stop, button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button, [aria-label*="Generating" i], [aria-label*="正在生成"]');
+  for (const el of els) {
+    if (el && el.offsetParent !== null) return true;
+  }
+  return false;
+})()`;
+
+const COUNT_RESPONSES_JS = `(() => {
+  const mr = document.querySelectorAll('model-response').length;
+  return mr > 0 ? mr : document.querySelectorAll('message-content, .model-response-text, .response-content').length;
+})()`;
+
+function isSubmissionConfirmed(st, prev = {}) {
+  if (!st || st.__evalError) return false;
+  const urlChanged = Boolean(
+    prev.url && st.url && st.url !== prev.url && /\/app\/[^/?#]+/i.test(st.url)
+  );
+  return Boolean(
+    st.edEmpty ||
+    (typeof st.uq === 'number' && st.uq > (prev.uq || 0)) ||
+    (typeof st.mr === 'number' && st.mr > (prev.mr || 0)) ||
+    urlChanged
+  );
 }
 
 function cdpClient(wsUrl) {
@@ -131,6 +172,7 @@ function cdpClient(wsUrl) {
     const ws = new WebSocket(wsUrl);
     let nextId = 1;
     const pending = new Map();
+    const listeners = new Map();
 
     const rejectAllPending = (reason) => {
       const err = new Error(reason);
@@ -182,7 +224,23 @@ function cdpClient(wsUrl) {
             }
           });
         },
+        on(method, fn) {
+          if (!method || typeof fn !== 'function') return;
+          let set = listeners.get(method);
+          if (!set) {
+            set = new Set();
+            listeners.set(method, set);
+          }
+          set.add(fn);
+        },
+        off(method, fn) {
+          const set = listeners.get(method);
+          if (!set) return;
+          set.delete(fn);
+          if (set.size === 0) listeners.delete(method);
+        },
         close() {
+          listeners.clear();
           try {
             ws.close();
           } catch (_e) {}
@@ -199,6 +257,15 @@ function cdpClient(wsUrl) {
           pending.delete(msg.id);
           if (msg.error) h.reject(new Error(msg.error.message || 'CDP error'));
           else h.resolve(msg.result);
+        } else if (!msg.id && msg.method) {
+          const set = listeners.get(msg.method);
+          if (set && set.size > 0) {
+            for (const fn of [...set]) {
+              try {
+                fn(msg.params);
+              } catch (_cbErr) {}
+            }
+          }
         }
       } catch (_e) {}
     });
@@ -325,7 +392,7 @@ async function switchGeminiModeAndModel(cdp, evalJs, webMode, modelName, thinkin
  * Filters out locked models (e.g., Carbon with lock icon on Pro accounts).
  */
 async function probeGeminiWebCapabilities(opts = {}) {
-  if (geminiTurnInFlight) {
+  if (geminiTurnsInFlight > 0) {
     return {
       models: [{ id: '', name: '跟随网页当前模型' }],
       webModes: [
@@ -345,7 +412,7 @@ async function probeGeminiWebCapabilities(opts = {}) {
       note: 'Gemini 正在生成回复中，暂不探测页面菜单',
     };
   }
-  return withGeminiLock(() => _probeGeminiWebCapabilitiesInner(opts));
+  return withGeminiInputLock(() => _probeGeminiWebCapabilitiesInner(opts));
 }
 
 async function _probeGeminiWebCapabilitiesInner({ browserRegistry, dataDir } = {}) {
@@ -578,50 +645,378 @@ async function _probeGeminiWebCapabilitiesInner({ browserRegistry, dataDir } = {
 }
 
 async function runGeminiWebTurn(opts) {
-  return withGeminiLock(async () => {
-    geminiTurnInFlight = true;
-    try {
-      return await _runGeminiWebTurnInner(opts);
-    } finally {
-      geminiTurnInFlight = false;
-    }
-  });
-}
-
-async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, model, thinkingLevel, attachments, promptText, onChunk, onTool, signal }) {
-  if (signal && signal.aborted) {
+  if (opts && opts.signal && opts.signal.aborted) {
     return { text: '[已手动停止]' };
   }
-  const reg = browserRegistry || new BrowserRegistry(dataDir);
-  const { port, tab, needsNav, justOpened, browser } = await reg.ensureTabForUrl(
-    'gemini',
-    GEMINI_URL,
-    /gemini\.google\.com/i,
-    onTool
-  );
-  const browserName = (browser && browser.name) || '默认浏览器';
-  const cdp = await cdpClient(tab.webSocketDebuggerUrl);
+  geminiTurnsInFlight += 1;
   try {
-    await cdp.call('Runtime.enable');
+    const ctx = await withGeminiInputLock(() => _prepareAndSubmitGeminiTurn(opts));
+    if (ctx && ctx.aborted) {
+      return { text: '[已手动停止]' };
+    }
+    return await _pollGeminiWebResponse(ctx, opts);
+  } finally {
+    geminiTurnsInFlight = Math.max(0, geminiTurnsInFlight - 1);
+  }
+}
+
+async function attachFilesToGeminiWeb(cdp, evalJs, attachFiles, onTool) {
+  if (!Array.isArray(attachFiles) || attachFiles.length === 0) return { uploaded: false, count: 0 };
+  if (onTool) onTool(`正在向 Gemini 网页上传 ${attachFiles.length} 个附件...`);
+
+  const fileNames = attachFiles.map((p) => path.basename(String(p)));
+  const hasZip = attachFiles.some((p) => /\.zip$/i.test(String(p)));
+
+  const inspectComposerUploadState = async () => {
+    const res = await evalJs(`(() => {
+      const names = ${JSON.stringify(fileNames)};
+      const composer =
+        document.querySelector('input-container, .input-area-container, .input-area, form') || document.body;
+      const chipEls = composer.querySelectorAll(
+        'uploader-file-preview, file-preview, [data-test-id*="file-preview"], .file-preview-container, button[aria-label*="Remove file" i], button[aria-label*="移除文件"], button[aria-label*="删除文件"], .attachment-preview, xap-file-preview'
+      );
+      const compText = (composer.innerText || '').toLowerCase();
+      let nameMatches = 0;
+      for (const n of names) {
+        const stem = n.toLowerCase();
+        const shortStem = stem.length > 12 ? stem.slice(0, 12) : stem;
+        if (shortStem && compText.includes(shortStem)) nameMatches += 1;
+      }
+      const uploading = Boolean(
+        composer.querySelector('mat-progress-bar, [role="progressbar"], .uploading, .upload-progress')
+      );
+      let toastError = '';
+      const alertEls = document.querySelectorAll('mat-snack-bar-container, [role="alert"], .mat-mdc-snack-bar-label');
+      const errRe = /不支持|无法上传|不能上传|超过|unsupported|can't upload|cannot upload|failed to upload|not supported|too large/i;
+      for (const el of alertEls) {
+        const t = (el.innerText || el.textContent || '').trim();
+        if (t && errRe.test(t)) {
+          toastError = t.slice(0, 200);
+          break;
+        }
+      }
+      return {
+        chipCount: Math.max(chipEls.length, nameMatches),
+        uploading,
+        toastError,
+      };
+    })()`);
+    if (!res || res.__evalError) return { chipCount: 0, uploading: false, toastError: '' };
+    return res;
+  };
+
+  const beforeState = await inspectComposerUploadState();
+  const beforeChips = beforeState.chipCount || 0;
+  let injectedVia = '';
+
+  // Attempt A: Direct DOM.setFileInputFiles with shadow DOM piercing
+  try {
+    await cdp.call('DOM.enable');
+    const doc = await cdp.call('DOM.getDocument', { depth: -1, pierce: true });
+    const rootId = doc && doc.root && doc.root.nodeId;
+    if (rootId) {
+      const q = await cdp.call('DOM.querySelectorAll', { nodeId: rootId, selector: 'input[type="file"]' });
+      const nodeIds = (q && Array.isArray(q.nodeIds) && q.nodeIds) || [];
+      if (nodeIds.length > 0) {
+        await cdp.call('DOM.setFileInputFiles', { nodeId: nodeIds[nodeIds.length - 1], files: attachFiles });
+        injectedVia = 'direct';
+        await sleep(1200);
+      }
+    }
+  } catch (_e) {}
+
+  let state = await inspectComposerUploadState();
+  if (state.toastError) {
+    throw new Error(
+      `Gemini 网页拒绝了附件上传：${state.toastError}${hasZip ? '（提示：Gemini 网页端部分账号不支持直接上传 .zip，建议解压或转为文本/文档后重试）' : ''}`
+    );
+  }
+
+  // Attempt B: Trigger composer-scoped upload button & intercept file chooser via CDP
+  if ((state.chipCount || 0) <= beforeChips) {
+    let chooserHandler = null;
+    let interceptEnabled = false;
     try {
-      await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true });
+      await cdp.call('Page.enable');
+      await cdp.call('Page.setInterceptFileChooserDialog', { enabled: true });
+      interceptEnabled = true;
+
+      let resolveChooser = null;
+      const chooserPromise = new Promise((resolve) => {
+        resolveChooser = resolve;
+      });
+      chooserHandler = (params) => {
+        if (resolveChooser) {
+          const r = resolveChooser;
+          resolveChooser = null;
+          r(params || null);
+        }
+      };
+      if (typeof cdp.on === 'function') {
+        cdp.on('Page.fileChooserOpened', chooserHandler);
+      }
+
+      const clickedTrigger = await evalJs(`(() => {
+        const composerSelector = '.input-area-container, input-container, .input-area, .input-buttons-wrapper-bottom, uploader';
+        const isVisible = (el) => el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+        const explicitSelectors = [
+          'uploader button',
+          'button.upload-card-button',
+          'button[aria-label*="打开上传文件菜单"]',
+          'button[aria-label*="Open upload file menu" i]',
+          'button[aria-label*="上传文件"]',
+          'button[aria-label*="Upload files" i]',
+          'button[aria-label*="添加文件"]',
+          'button[aria-label*="Add files" i]',
+        ];
+        for (const sel of explicitSelectors) {
+          const btns = [...document.querySelectorAll(sel)].filter((b) => isVisible(b) && b.closest(composerSelector));
+          if (btns.length > 0) {
+            btns[btns.length - 1].click();
+            return { ok: true, how: sel };
+          }
+        }
+        const addIconBtns = [...document.querySelectorAll('button')].filter((b) => {
+          if (!isVisible(b)) return false;
+          if (!b.closest(composerSelector)) return false;
+          return Boolean(b.querySelector('mat-icon[fonticon="add"], mat-icon[data-mat-icon-name="add"]'));
+        });
+        if (addIconBtns.length > 0) {
+          addIconBtns[addIconBtns.length - 1].click();
+          return { ok: true, how: 'composer-add-icon' };
+        }
+        return { ok: false };
+      })()`, true, false, false);
+
+      if (clickedTrigger && clickedTrigger.ok) {
+        let chooserParams = await Promise.race([chooserPromise, sleep(1000).then(() => '__timeout__')]);
+        if (chooserParams === '__timeout__') {
+          await evalJs(`(() => {
+            const containers = document.querySelectorAll('.cdk-overlay-container, [role="menu"]');
+            const re = /^(上传文件|从计算机上传|Upload files?|Upload from computer)/i;
+            for (const c of containers) {
+              const items = [...c.querySelectorAll('button, [role="menuitem"], mat-list-item, div[tabindex]')];
+              const hit = items.find((el) => {
+                if (el.offsetParent === null) return false;
+                const txt = (el.innerText || el.textContent || '').trim();
+                return re.test(txt);
+              });
+              if (hit) {
+                hit.click();
+                return true;
+              }
+            }
+            return false;
+          })()`, true, false, false);
+          chooserParams = await Promise.race([chooserPromise, sleep(3500).then(() => null)]);
+        }
+
+        if (chooserParams && chooserParams.backendNodeId) {
+          await cdp.call('DOM.setFileInputFiles', {
+            backendNodeId: chooserParams.backendNodeId,
+            files: attachFiles,
+          });
+          injectedVia = 'chooser';
+          await sleep(800);
+        }
+      }
+    } catch (_e) {
+    } finally {
+      if (chooserHandler && typeof cdp.off === 'function') {
+        cdp.off('Page.fileChooserOpened', chooserHandler);
+      }
+      if (interceptEnabled) {
+        try {
+          await cdp.call('Page.setInterceptFileChooserDialog', { enabled: false });
+        } catch (_e) {}
+      }
+    }
+  }
+
+  // Wait up to 25s for upload confirmation (chip present & not uploading)
+  const waitStart = Date.now();
+  while (Date.now() - waitStart < 25000) {
+    state = await inspectComposerUploadState();
+    if (state.toastError) {
+      throw new Error(
+        `Gemini 网页拒绝了附件上传：${state.toastError}${hasZip ? '（提示：Gemini 网页端部分账号不支持直接上传 .zip，建议解压或转为文本/文档后重试）' : ''}`
+      );
+    }
+    if ((state.chipCount || 0) > beforeChips && !state.uploading) {
+      return { uploaded: true, count: attachFiles.length, via: injectedVia || 'confirmed' };
+    }
+    await sleep(500);
+  }
+
+  if (!injectedVia && (state.chipCount || 0) <= beforeChips) {
+    throw new Error(
+      `未能将附件自动上传到 Gemini 网页（可能该格式不被网页端支持或页面控件未就绪），已取消发送，请检查 Gemini 窗口后重试。${hasZip ? '（若为 .zip 文件，建议先解压或转为文本后重试）' : ''}`
+    );
+  }
+  return { uploaded: Boolean(injectedVia), count: attachFiles.length, via: injectedVia };
+}
+
+async function insertTextIntoGeminiEditor(cdp, evalJs, promptText) {
+  const str = String(promptText || '');
+  if (!str) return { ok: false, method: 'empty' };
+
+  const readEditorLen = async () => {
+    const len = await evalJs(
+      `(() => {
+        const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+        if (!editor) return 0;
+        const val = editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '');
+        return val.trim().length;
+      })()`,
+      false,
+      false,
+      true,
+      6000
+    );
+    return typeof len === 'number' && !Number.isNaN(len) ? len : 0;
+  };
+
+  // Tier 1: Atomic text-only ClipboardEvent('paste') — bypasses TrustedHTML CSP and avoids Quill O(N^2) hangs
+  const pasteRes = await evalJs(
+    `(() => {
+      const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+      if (!editor) return false;
+      editor.focus();
+      const text = ${JSON.stringify(str)};
+      if (editor.tagName === 'TEXTAREA') {
+        editor.value = text;
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
+      }
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', text);
+        const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+        editor.dispatchEvent(ev);
+        return true;
+      } catch (_e) {
+        return false;
+      }
+    })()`,
+    true,
+    false,
+    false,
+    8000
+  );
+  if (pasteRes && !pasteRes.__evalError) {
+    await sleep(180);
+    if ((await readEditorLen()) > 0) {
+      return { ok: true, method: 'paste' };
+    }
+  }
+
+  // Tier 2: document.execCommand('insertText') fallback
+  const execRes = await evalJs(
+    `(() => {
+      const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+      if (!editor) return false;
+      editor.focus();
+      if (editor.tagName === 'TEXTAREA') {
+        editor.value = ${JSON.stringify(str)};
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(editor);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        document.execCommand('insertText', false, ${JSON.stringify(str)});
+        editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(str)} }));
+      }
+      return true;
+    })()`,
+    true,
+    false,
+    false,
+    8000
+  );
+  if (execRes && !execRes.__evalError) {
+    await sleep(180);
+    if ((await readEditorLen()) > 0) {
+      return { ok: true, method: 'execCommand' };
+    }
+  }
+
+  // Tier 3: Last-resort chunked CDP Input.insertText (<=400 chars per chunk, 8s timeout)
+  for (let i = 0; i < str.length; i += 400) {
+    await cdp.call('Input.insertText', { text: str.slice(i, i + 400) }, 8000);
+    await sleep(25);
+  }
+  await sleep(180);
+  if ((await readEditorLen()) > 0) {
+    return { ok: true, method: 'chunked_cdp' };
+  }
+
+  return { ok: false, method: 'none' };
+}
+
+async function _prepareAndSubmitGeminiTurn({ convId, dataDir, cwd, browserRegistry, webMode, model, thinkingLevel, attachments, promptText, onTool, signal }) {
+  if (signal && signal.aborted) {
+    return { aborted: true };
+  }
+  const reg = browserRegistry || new BrowserRegistry(dataDir);
+  const tabKey = convId ? String(convId) : 'default';
+
+  const connectHealthyTab = async (allowRebuild = true) => {
+    const info = await reg.ensureTabForUrl(
+      'gemini',
+      GEMINI_URL,
+      /gemini\.google\.com/i,
+      onTool,
+      { tabKey }
+    );
+    const conn = await cdpClient(info.tab.webSocketDebuggerUrl);
+    try {
+      await conn.call('Runtime.enable', {}, 5000);
+      await conn.call('Runtime.evaluate', { expression: '1', returnByValue: true }, 5000);
+      return { ...info, cdp: conn };
+    } catch (pingErr) {
+      try { conn.close(); } catch (_e) {}
+      if (!allowRebuild) {
+        throw new Error(`Gemini 网页标签页无响应，且自动重建后仍失败：${pingErr.message}`);
+      }
+      if (onTool) onTool('检测到旧 Gemini 标签页无响应，正在自动重建健康标签页...');
+      await reg.closeTab(info.port, info.tab.id).catch(() => {});
+      reg.releaseConvTab('gemini', tabKey);
+      await sleep(400);
+      return connectHealthyTab(false);
+    }
+  };
+
+  const { port, tab, needsNav, justOpened, browser, cdp } = await connectHealthyTab(true);
+  const browserName = (browser && browser.name) || '默认浏览器';
+  let handoff = false;
+  try {
+    try {
+      await cdp.call('Emulation.setFocusEmulationEnabled', { enabled: true }, 5000);
     } catch (_e) {}
     if (needsNav) {
-      await cdp.call('Page.enable');
-      await cdp.call('Page.navigate', { url: GEMINI_URL });
+      await cdp.call('Page.enable', {}, 8000);
+      await cdp.call('Page.navigate', { url: GEMINI_URL }, 15000);
       await sleep(2500);
     } else if (justOpened) {
       await sleep(2500);
     }
 
-    const evalJs = async (expression, userGesture = false, awaitPromise = false, idempotent = true) => {
+    const evalJs = async (expression, userGesture = false, awaitPromise = false, idempotent = true, timeoutMs = 15000) => {
       const exec = async () => {
-        const res = await cdp.call('Runtime.evaluate', {
-          expression,
-          returnByValue: true,
-          awaitPromise,
-          userGesture,
-        });
+        const res = await cdp.call(
+          'Runtime.evaluate',
+          {
+            expression,
+            returnByValue: true,
+            awaitPromise,
+            userGesture,
+          },
+          timeoutMs
+        );
         if (res && res.exceptionDetails) {
           const msg =
             (res.exceptionDetails.exception && res.exceptionDetails.exception.description) ||
@@ -645,69 +1040,74 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       }
     };
 
-    // Smart hydration poll (up to 15s): hidden/minimized Chromium windows throttle timers while loading Angular/SPA
-    let state = null;
-    let consecutiveLoginHits = 0;
-    let hydrationErrors = 0;
-    let reloadedOnce = false;
-    const pollStart = Date.now();
-    const maxWaitMs = 15000;
-    while (Date.now() - pollStart < maxWaitMs) {
-      try {
-        state = await evalJs(`(() => {
-        const url = location.href || '';
-        const readyState = document.readyState || '';
-        const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
-        const hasSignInLink = [...document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"], button')].some(el => {
-          if (!el.offsetParent) return false;
-          const txt = (el.innerText || '').trim();
-          return /^(登录|Sign in)$/i.test(txt);
-        });
-        const hasAccountAvatar = Boolean(document.querySelector('a[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google Account"], button[aria-label*="Google 账号"], img[alt*="Profile"]'));
-        const onLoginPage = /accounts\.google\.com/i.test(url);
-        const needsLogin = onLoginPage || (readyState === 'complete' && hasSignInLink && !hasAccountAvatar);
-        const count = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content').length;
-        const uqCount = document.querySelectorAll('user-query').length;
-        return { url, readyState, onLoginPage, hasEditor: Boolean(editor), hasAccountAvatar, needsLogin, respCount: count, uqCount };
-      })()`);
-        hydrationErrors = 0;
-      } catch (err) {
-        hydrationErrors += 1;
-        if (hydrationErrors >= 2 && !reloadedOnce) {
-          reloadedOnce = true;
-          try {
-            await cdp.call('Page.enable', {}, 8000);
-            await cdp.call('Page.navigate', { url: GEMINI_URL }, 15000);
-            await sleep(2500);
-            hydrationErrors = 0;
-            continue;
-          } catch (_reErr) {}
+    const hydrateEditor = async (maxWaitMs = 15000) => {
+      let state = null;
+      let consecutiveLoginHits = 0;
+      let hydrationErrors = 0;
+      let reloadedOnce = false;
+      const pollStart = Date.now();
+      while (Date.now() - pollStart < maxWaitMs) {
+        try {
+          state = await evalJs(`(() => {
+            const url = location.href || '';
+            const readyState = document.readyState || '';
+            const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+            const hasSignInLink = [...document.querySelectorAll('a[href*="accounts.google.com/ServiceLogin"], a[href*="accounts.google.com/signin"], button')].some(el => {
+              if (!el.offsetParent) return false;
+              const txt = (el.innerText || '').trim();
+              return /^(登录|Sign in)$/i.test(txt);
+            });
+            const hasAccountAvatar = Boolean(document.querySelector('a[aria-label*="Google Account"], a[aria-label*="Google 账号"], button[aria-label*="Google Account"], button[aria-label*="Google 账号"], img[alt*="Profile"]'));
+            const onLoginPage = /accounts\\.google\\.com/i.test(url);
+            const needsLogin = onLoginPage || (readyState === 'complete' && hasSignInLink && !hasAccountAvatar);
+            const count = ${COUNT_RESPONSES_JS};
+            const uqCount = document.querySelectorAll('user-query').length;
+            const generating = ${IS_GENERATING_JS};
+            return { url, readyState, onLoginPage, hasEditor: Boolean(editor), hasAccountAvatar, needsLogin, respCount: count, uqCount, generating };
+          })()`);
+          hydrationErrors = 0;
+        } catch (err) {
+          hydrationErrors += 1;
+          if (hydrationErrors >= 2 && !reloadedOnce) {
+            reloadedOnce = true;
+            try {
+              await cdp.call('Page.enable', {}, 8000);
+              await cdp.call('Page.navigate', { url: GEMINI_URL }, 15000);
+              await sleep(2500);
+              hydrationErrors = 0;
+              continue;
+            } catch (_reErr) {}
+          }
+          if (hydrationErrors >= 3) {
+            throw new Error(`Gemini 网页标签页无响应（可能被浏览器冻结），请先重启对应的 Gemini 浏览器窗口后再试：${err.message}`);
+          }
+          await sleep(600);
+          continue;
         }
-        if (hydrationErrors >= 3) {
-          throw new Error(`Gemini 网页标签页无响应（可能被浏览器冻结），请先重启对应的 Gemini 浏览器窗口后再试：${err.message}`);
-        }
-        await sleep(600);
-        continue;
-      }
 
-      if (state && state.__evalError) {
-        throw new Error(`检查 Gemini 页面状态失败：${state.__evalError}`);
+        if (state && state.__evalError) {
+          throw new Error(`检查 Gemini 页面状态失败：${state.__evalError}`);
+        }
+        if (state && state.hasEditor && !state.needsLogin) {
+          break;
+        }
+        if (state && state.onLoginPage) {
+          consecutiveLoginHits = 99;
+          break;
+        }
+        if (state && state.needsLogin) {
+          consecutiveLoginHits += 1;
+          if (consecutiveLoginHits >= 4) break;
+        } else {
+          consecutiveLoginHits = 0;
+        }
+        await sleep(500);
       }
-      if (state && state.hasEditor && !state.needsLogin) {
-        break;
-      }
-      if (state && state.onLoginPage) {
-        consecutiveLoginHits = 99;
-        break;
-      }
-      if (state && state.needsLogin) {
-        consecutiveLoginHits += 1;
-        if (consecutiveLoginHits >= 4) break; // ~2s steady confirmation before disturbing user
-      } else {
-        consecutiveLoginHits = 0;
-      }
-      await sleep(500);
-    }
+      return { state, consecutiveLoginHits };
+    };
+
+    // Smart hydration poll (up to 15s)
+    let { state, consecutiveLoginHits } = await hydrateEditor(15000);
 
     if (!state || state.needsLogin || consecutiveLoginHits >= 4) {
       await reg.setBrowserWindowVisible(port, true, tab.id).catch(() => {});
@@ -723,33 +1123,70 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       );
     }
 
-    const prevCount = state.respCount || 0;
-    const prevUserQueries = state.uqCount || 0;
+    // Pre-send busy-page guard: never type/click into a tab that is still actively generating
+    if (state.generating) {
+      if (onTool) onTool('检测到 Gemini 网页上一轮仍在生成，等待就绪...');
+      const busyStart = Date.now();
+      let stillBusy = true;
+      while (Date.now() - busyStart < 12000) {
+        if (signal && signal.aborted) {
+          return { aborted: true };
+        }
+        await sleep(800);
+        const gen = await evalJs(IS_GENERATING_JS);
+        if (!gen || gen.__evalError) {
+          stillBusy = false;
+          break;
+        }
+      }
+      if (stillBusy) {
+        if (onTool) onTool('上一轮生成未结束，正在打开新 Gemini 对话...');
+        await cdp.call('Page.enable', {}, 8000);
+        await cdp.call('Page.navigate', { url: GEMINI_URL }, 15000);
+        await sleep(2500);
+        const re = await hydrateEditor(10000);
+        if (!re.state || !re.state.hasEditor || re.state.generating) {
+          throw new Error('Gemini 网页上一轮仍在生成且未能切换到新对话，请稍后再试或检查独立窗口。');
+        }
+        state = re.state;
+      }
+    }
+
     const mediaSaveDir = cwd || dataDir;
     await enableTabDownloadDir(cdp, mediaSaveDir);
     const seenImgs = await snapshotImageSrcs(cdp, 'model-response');
     await switchGeminiModeAndModel(cdp, evalJs, webMode, model, thinkingLevel);
 
-    // Attach local images/files via CDP file input if provided
+    // Attach local images/files via verified CDP upload cascade
     const attachFiles = (Array.isArray(attachments) ? attachments : [])
       .map((a) => (typeof a === 'string' ? a : a && a.absPath))
       .filter((p) => p && fs.existsSync(p));
     if (attachFiles.length) {
-      try {
-        await cdp.call('DOM.enable');
-        const doc = await cdp.call('DOM.getDocument', { depth: -1 });
-        const q = doc && doc.root ? await cdp.call('DOM.querySelector', { nodeId: doc.root.nodeId, selector: 'input[type="file"]' }) : null;
-        if (q && q.nodeId) {
-          await cdp.call('DOM.setFileInputFiles', { nodeId: q.nodeId, files: attachFiles });
-          await sleep(600);
-        }
-      } catch (_e) {}
+      await attachFilesToGeminiWeb(cdp, evalJs, attachFiles, onTool);
     }
 
     if (signal && signal.aborted) {
-      return { text: '[已手动停止]' };
+      return { aborted: true };
     }
     if (onTool) onTool('正在向 Gemini 网页发送指令...');
+
+    // Snapshot pre-send baseline right before typing
+    const baseline = await evalJs(`(() => {
+      const nodes = document.querySelectorAll('model-response .markdown, model-response message-content, message-content .markdown, model-response .model-response-text, .response-content, response-container .markdown, [data-test-id*="response"]');
+      const last = nodes.length ? nodes[nodes.length - 1] : null;
+      return {
+        url: location.href || '',
+        mr: ${COUNT_RESPONSES_JS},
+        uq: document.querySelectorAll('user-query').length,
+        lastRespText: last ? (last.innerText || '').trim() : '',
+      };
+    })()`);
+    const prev = {
+      url: (baseline && !baseline.__evalError && baseline.url) || state.url || '',
+      mr: (baseline && !baseline.__evalError && typeof baseline.mr === 'number') ? baseline.mr : (state.respCount || 0),
+      uq: (baseline && !baseline.__evalError && typeof baseline.uq === 'number') ? baseline.uq : (state.uqCount || 0),
+      lastRespText: (baseline && !baseline.__evalError && baseline.lastRespText) || '',
+    };
 
     // Step 1: Focus editor & select all existing content (NEVER assign innerHTML — Gemini enforces Trusted Types)
     const focused = await evalJs(`(() => {
@@ -777,74 +1214,66 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       );
     }
 
-    // Step 2: Insert text via native Chromium CDP Input.insertText (bypasses TrustedHTML CSP)
-    await cdp.call('Input.insertText', { text: String(promptText) });
-    await sleep(180);
-
-    // Step 3: Verify text landed; fallback to execCommand('insertText') if needed
-    let hasText = await evalJs(`(() => {
-      const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
-      if (!editor) return false;
-      const val = editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '');
-      return val.trim().length > 0;
-    })()`);
-
-    if (!hasText || hasText.__evalError) {
-      await evalJs(`(() => {
-        const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
-        if (!editor) return false;
-        editor.focus();
-        if (editor.tagName === 'TEXTAREA') {
-          editor.value = ${JSON.stringify(String(promptText))};
-          editor.dispatchEvent(new Event('input', { bubbles: true }));
-        } else {
-          document.execCommand('insertText', false, ${JSON.stringify(String(promptText))});
-          editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(String(promptText))} }));
-        }
-        return true;
-      })()`, false, false, false);
-      await sleep(180);
-      hasText = await evalJs(`(() => {
-        const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
-        if (!editor) return false;
-        const val = editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '');
-        return val.trim().length > 0;
-      })()`);
+    // Step 2 & 3: Atomic paste-first insertion (avoids Quill O(N^2) CDP hangs) with zombie-tab cleanup on timeout
+    let insertRes;
+    try {
+      insertRes = await insertTextIntoGeminiEditor(cdp, evalJs, promptText);
+    } catch (insertErr) {
+      if (/CDP 调用超时/i.test(String((insertErr && insertErr.message) || ''))) {
+        await reg.closeTab(port, tab.id).catch(() => {});
+        reg.releaseConvTab('gemini', tabKey);
+        throw new Error('Gemini 网页输入卡死无响应，已自动关闭并释放该异常标签页。请直接重试一次（将自动重建健康窗口）。');
+      }
+      throw insertErr;
     }
 
-    if (!hasText || hasText.__evalError) {
+    if (!insertRes || !insertRes.ok) {
       throw new Error('未能把内容填入 Gemini 网页输入框，请确认页面已加载完成且处于可输入状态。');
     }
 
-    // Step 4: Verified 3-method submit cascade (handles backgrounded/hidden tabs)
+    // Step 4: Verified 3-method submit cascade (strictly excludes Stop buttons)
     const checkSubmitted = async () => {
       const st = await evalJs(`(() => {
         const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
         const edText = editor ? (editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '')).trim() : '';
         const uq = document.querySelectorAll('user-query').length;
-        const mr = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content').length;
-        const stop = Boolean(document.querySelector('mat-icon[fonticon="stop"], button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button'));
-        return { edEmpty: edText.length === 0, uq, mr, stop, vis: document.visibilityState };
+        const mr = ${COUNT_RESPONSES_JS};
+        const stop = ${IS_GENERATING_JS};
+        return { edEmpty: edText.length === 0, uq, mr, stop, url: location.href || '', vis: document.visibilityState };
       })()`);
       if (!st || st.__evalError) return { ok: false, state: st };
-      const ok = st.edEmpty || st.uq > prevUserQueries || st.mr > prevCount || st.stop;
-      return { ok, state: st };
+      return { ok: isSubmissionConfirmed(st, prev), state: st };
     };
 
-    let submitCheck = { ok: false, state: null };
+    const waitForSubmit = async (maxMs) => {
+      const startWait = Date.now();
+      let last = { ok: false, state: null };
+      while (Date.now() - startWait < maxMs) {
+        if (signal && signal.aborted) return { ok: false, aborted: true, state: last.state };
+        await sleep(300);
+        last = await checkSubmitted();
+        if (last.ok) return last;
+      }
+      return last;
+    };
 
-    // Wait briefly for send button to render
-    await sleep(300);
+    // Wait for strict send button to bind/enable (handles long prompts and fresh attachments)
+    const sendWaitLimitMs = attachFiles.length ? 5000 : 1500;
+    const btnWaitStart = Date.now();
+    while (Date.now() - btnWaitStart < sendWaitLimitMs) {
+      const ready = await evalJs(`Boolean(${FIND_SEND_BUTTON_JS})`);
+      if (ready && !ready.__evalError) break;
+      await sleep(200);
+    }
 
-    // Method A: userGesture:true DOM click on enabled send button
+    // Method A: userGesture:true DOM click on strict send button (never clicks Stop!)
     await evalJs(`(() => {
-      const candidates = [...document.querySelectorAll('gem-icon-button.send-button button, button.send-button, button[aria-label*="发送"], button[aria-label*="Send" i], button[aria-label*="提交"], button.submit')];
-      const btn = candidates.find(b => b.offsetParent !== null && !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+      const btn = ${FIND_SEND_BUTTON_JS};
       if (btn) { btn.click(); return true; }
       return false;
     })()`, true, false, false);
-    await sleep(1200);
-    submitCheck = await checkSubmitted();
+    let submitCheck = await waitForSubmit(2500);
+    if (submitCheck.aborted) return { aborted: true };
 
     // Method B: native CDP Enter key sequence (rawKeyDown -> char -> keyUp) on focused editor
     if (!submitCheck.ok) {
@@ -873,17 +1302,16 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
         windowsVirtualKeyCode: 13,
         nativeVirtualKeyCode: 13,
       });
-      await sleep(700);
-      submitCheck = await checkSubmitted();
+      submitCheck = await waitForSubmit(1800);
+      if (submitCheck.aborted) return { aborted: true };
     }
 
-    // Method C: bring tab to front & trusted CDP mouse click at send button center
+    // Method C: bring tab to front & trusted CDP mouse click at strict send button center
     if (!submitCheck.ok) {
       try { await cdp.call('Page.bringToFront'); } catch (_e) {}
       await sleep(250);
       const btnInfo = await evalJs(`(() => {
-        const candidates = [...document.querySelectorAll('gem-icon-button.send-button button, button.send-button, button[aria-label*="发送"], button[aria-label*="Send" i], button[aria-label*="提交"], button.submit')];
-        const btn = candidates.find(b => b.offsetParent !== null && !b.disabled && b.getAttribute('aria-disabled') !== 'true');
+        const btn = ${FIND_SEND_BUTTON_JS};
         if (!btn) return { ok: false };
         const r = btn.getBoundingClientRect();
         return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2 };
@@ -893,8 +1321,8 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
         await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: btnInfo.x, y: btnInfo.y, button: 'left', clickCount: 1 });
         await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: btnInfo.x, y: btnInfo.y, button: 'left', clickCount: 1 });
       }
-      await sleep(700);
-      submitCheck = await checkSubmitted();
+      submitCheck = await waitForSubmit(3000);
+      if (submitCheck.aborted) return { aborted: true };
     }
 
     if (!submitCheck.ok) {
@@ -903,10 +1331,33 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       );
     }
 
+    handoff = true;
+    return {
+      cdp,
+      evalJs,
+      mediaSaveDir,
+      seenImgs,
+      prevCount: prev.mr,
+      prevUserQueries: prev.uq,
+      prevUrl: prev.url,
+      prevLastRespText: prev.lastRespText,
+      webMode,
+    };
+  } finally {
+    if (!handoff) {
+      try { cdp.close(); } catch (_e) {}
+    }
+  }
+}
+
+async function _pollGeminiWebResponse(ctx, { onChunk, onTool, signal, unsentGraceMs = 25000, pollIntervalMs = 600 } = {}) {
+  const { cdp, evalJs, mediaSaveDir, seenImgs, prevCount, prevUserQueries, prevUrl, prevLastRespText, webMode } = ctx;
+  try {
     if (onTool) onTool('等待 Gemini 网页回复...');
     let lastText = '';
     let stableTicks = 0;
     let consecutivePollErrors = 0;
+    let everSawActivity = false;
     const start = Date.now();
     let lastActivityAt = start;
     const idleLimitMs = webMode === 'task' ? 360000 : 240000;
@@ -916,26 +1367,30 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       if (signal && signal.aborted) {
         try {
           await evalJs(`(() => {
-            const btn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button');
+            const btn = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button')].find(el => el.offsetParent !== null);
             if (btn) btn.click();
           })()`, true, false, false);
         } catch (_e) {}
         return { text: lastText || '[已手动停止]' };
       }
-      await sleep(600);
+      await sleep(pollIntervalMs);
       let poll = null;
       try {
         poll = await evalJs(`(() => {
-        const nodes = document.querySelectorAll('model-response .markdown, model-response message-content, message-content .markdown, model-response .model-response-text, .response-content, response-container .markdown, [data-test-id*="response"]');
-        const stopBtn = document.querySelector('mat-icon[fonticon="stop"], button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button, [aria-label*="Generating" i], [aria-label*="正在生成"]');
-        const count = document.querySelectorAll('model-response, message-content, .model-response-text, .response-content, response-container').length;
-        const last = nodes.length ? nodes[nodes.length - 1] : null;
-        return {
-          count,
-          generating: Boolean(stopBtn),
-          text: last ? (last.innerText || '').trim() : ''
-        };
-      })()`);
+          const nodes = document.querySelectorAll('model-response .markdown, model-response message-content, message-content .markdown, model-response .model-response-text, .response-content, response-container .markdown, [data-test-id*="response"]');
+          const count = ${COUNT_RESPONSES_JS};
+          const uq = document.querySelectorAll('user-query').length;
+          const url = location.href || '';
+          const editor = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"], textarea');
+          const edLen = editor ? (editor.tagName === 'TEXTAREA' ? editor.value : (editor.innerText || editor.textContent || '')).trim().length : 0;
+          const generating = ${IS_GENERATING_JS};
+          const last = nodes.length ? nodes[nodes.length - 1] : null;
+          const text = last ? (last.innerText || '').trim() : '';
+          const allMr = document.querySelectorAll('model-response');
+          const newestMrText = allMr.length ? (allMr[allMr.length - 1].innerText || '') : '';
+          const stoppedBanner = !text && /你已让系统停止这条回答|You stopped this response/i.test(newestMrText);
+          return { count, uq, url, edLen, generating, text, stoppedBanner };
+        })()`);
         consecutivePollErrors = 0;
       } catch (pollErr) {
         consecutivePollErrors += 1;
@@ -946,10 +1401,34 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
       }
 
       if (!poll || poll.__evalError) continue;
+      if (
+        poll.generating ||
+        poll.uq > prevUserQueries ||
+        poll.count > prevCount ||
+        (poll.url && prevUrl && poll.url !== prevUrl) ||
+        (poll.text && poll.text !== prevLastRespText)
+      ) {
+        everSawActivity = true;
+      }
       if (poll.generating) {
         lastActivityAt = Date.now();
       }
-      if (poll.count > prevCount && poll.text) {
+
+      // Fast-fail #1: never wait 4-6 minutes on a prompt that never actually left the composer
+      if (Date.now() - start >= unsentGraceMs && !everSawActivity && !poll.generating && poll.edLen > 0) {
+        throw new Error('Gemini 网页未能真正发出该消息（输入框仍有未发送内容），已提前释放通道，请重试或检查独立窗口。');
+      }
+
+      // Fast-fail #2: detect aborted/stopped response immediately instead of hanging until timeout
+      if (poll.count > prevCount && !poll.generating && poll.stoppedBanner && !poll.text) {
+        throw new Error('Gemini 本次回答在网页端被中止，请重试。');
+      }
+
+      const hasNewResponse =
+        poll.count > prevCount ||
+        (poll.uq > prevUserQueries && Boolean(poll.text) && poll.text !== prevLastRespText);
+
+      if (hasNewResponse && poll.text) {
         if (poll.text !== lastText) {
           lastText = poll.text;
           stableTicks = 0;
@@ -978,7 +1457,7 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
 
     try {
       await evalJs(`(() => {
-        const btn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button');
+        const btn = [...document.querySelectorAll('button[aria-label*="Stop" i], button[aria-label*="停止"], .stop-button')].find(el => el.offsetParent !== null);
         if (btn) btn.click();
       })()`, true, false, false);
     } catch (_e) {}
@@ -988,8 +1467,24 @@ async function _runGeminiWebTurnInner({ dataDir, cwd, browserRegistry, webMode, 
         : '等待 Gemini 网页回复超时，请查看独立 Gemini 窗口确认是否遇到人机验证或网络波动。'
     );
   } finally {
-    cdp.close();
+    try { cdp.close(); } catch (_e) {}
   }
 }
 
-module.exports = { runGeminiWebTurn, probeGeminiWebCapabilities, detectDefaultBrowser, getJson, cdpClient, FALLBACK_PORTS, GEMINI_DEBUG_PORT };
+module.exports = {
+  runGeminiWebTurn,
+  probeGeminiWebCapabilities,
+  detectDefaultBrowser,
+  getJson,
+  cdpClient,
+  insertTextIntoGeminiEditor,
+  attachFilesToGeminiWeb,
+  withGeminiInputLock,
+  FIND_SEND_BUTTON_JS,
+  IS_GENERATING_JS,
+  COUNT_RESPONSES_JS,
+  isSubmissionConfirmed,
+  _pollGeminiWebResponse,
+  FALLBACK_PORTS,
+  GEMINI_DEBUG_PORT,
+};

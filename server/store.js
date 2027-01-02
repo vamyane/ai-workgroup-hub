@@ -85,11 +85,21 @@ function buildInitialState(agents) {
     theme: 'light',
     unifiedRootDir: ws,
     workspaceGuardMode: 'guide',
+    sendKeyMode: 'enter',
+    privacyMode: false,
     personas: {},
     recommendedRolesEnabled: false,
     personaDefaultCleared: true,
     conversations,
   };
+}
+
+function normalizeMaxHops(raw, fallback = 3) {
+  if (raw === 0 || raw === '0' || raw === 'unlimited' || raw === Infinity) return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  if (n === 0) return 0;
+  return Math.min(Math.max(Math.round(n), 1), 100);
 }
 
 class HubStore {
@@ -106,6 +116,19 @@ class HubStore {
           if (!parsed.unifiedRootDir) {
             parsed.unifiedRootDir = inferUnifiedRoot(parsed.conversations);
           }
+          if (parsed.sendKeyMode !== 'enter' && parsed.sendKeyMode !== 'ctrl_enter') {
+            parsed.sendKeyMode = 'enter';
+          }
+          if (typeof parsed.privacyMode !== 'boolean') {
+            parsed.privacyMode = false;
+          }
+          if (!Array.isArray(parsed.extraReadOnlyDirs)) {
+            parsed.extraReadOnlyDirs = [];
+          } else {
+            parsed.extraReadOnlyDirs = parsed.extraReadOnlyDirs
+              .map((d) => String(d || '').trim())
+              .filter(Boolean);
+          }
           // One-time migration: default personas stay blank unless user explicitly applies recommended roles
           if (!parsed.personaDefaultCleared) {
             parsed.personas = {};
@@ -115,6 +138,9 @@ class HubStore {
           // Normalize stale 'streaming' messages left behind by an unclean exit
           let normalized = false;
           for (const c of parsed.conversations) {
+            if (c && c.type === 'group' && (!c.collab || typeof c.collab !== 'object')) {
+              c.collab = { charter: '', decisions: [], tasks: [], bridgedFiles: [], summarizerId: '' };
+            }
             if (!Array.isArray(c.messages)) continue;
             for (const m of c.messages) {
               if (m && m.status === 'streaming') {
@@ -207,10 +233,48 @@ class HubStore {
       theme: this.state.theme || 'light',
       unifiedRootDir: this.state.unifiedRootDir || DEFAULT_WORKSPACE,
       workspaceGuardMode: this.state.workspaceGuardMode === 'strict' ? 'strict' : 'guide',
+      extraReadOnlyDirs: Array.isArray(this.state.extraReadOnlyDirs) ? this.state.extraReadOnlyDirs : [],
+      sendKeyMode: this.state.sendKeyMode === 'ctrl_enter' ? 'ctrl_enter' : 'enter',
+      privacyMode: Boolean(this.state.privacyMode),
       personas: this.state.personas || {},
       recommendedRolesEnabled: Boolean(this.state.recommendedRolesEnabled),
       conversations: (this.state.conversations || []).filter((c) => !(c.type === 'dm' && c.hidden)),
       defaultWorkspace: this.state.unifiedRootDir || DEFAULT_WORKSPACE,
+    };
+  }
+
+  setExtraReadOnlyDirs(dirs) {
+    const seen = new Set();
+    const out = [];
+    for (const raw of Array.isArray(dirs) ? dirs : []) {
+      const clean = String(raw || '').trim().replace(/[\\/]+$/, '');
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+    }
+    this.state.extraReadOnlyDirs = out.slice(0, 30);
+    this.save();
+    return this.state.extraReadOnlyDirs;
+  }
+
+  addExtraReadOnlyDir(dir) {
+    const cur = Array.isArray(this.state.extraReadOnlyDirs) ? this.state.extraReadOnlyDirs : [];
+    return this.setExtraReadOnlyDirs([...cur, dir]);
+  }
+
+  setPreferences({ sendKeyMode, privacyMode } = {}) {
+    if (sendKeyMode !== undefined) {
+      this.state.sendKeyMode = sendKeyMode === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
+    }
+    if (privacyMode !== undefined) {
+      this.state.privacyMode = Boolean(privacyMode);
+    }
+    this.save();
+    return {
+      sendKeyMode: this.state.sendKeyMode === 'ctrl_enter' ? 'ctrl_enter' : 'enter',
+      privacyMode: Boolean(this.state.privacyMode),
     };
   }
 
@@ -284,9 +348,10 @@ class HubStore {
       name: String(name || '新建工作群').trim() || '新建工作群',
       members: cleanMembers,
       leaderId: cleanMembers.includes(leaderId) ? leaderId : '',
-      maxHops: Math.min(Math.max(Number(maxHops) || 3, 1), 6),
+      maxHops: normalizeMaxHops(maxHops, 3),
       parallelMode: Boolean(parallelMode),
       groupRule: String(groupRule || '').trim(),
+      collab: { charter: '', decisions: [], tasks: [], bridgedFiles: [], summarizerId: '' },
       workspaceDir: ws,
       updatedAt: Date.now(),
       messages: [
@@ -316,7 +381,7 @@ class HubStore {
     }
     if (patch.groupRule !== undefined) conv.groupRule = String(patch.groupRule).trim();
     if (patch.maxHops !== undefined) {
-      conv.maxHops = Math.min(Math.max(Number(patch.maxHops) || 3, 1), 6);
+      conv.maxHops = normalizeMaxHops(patch.maxHops, conv.maxHops === 0 ? 0 : (conv.maxHops || 3));
     }
     if (patch.parallelMode !== undefined) {
       conv.parallelMode = Boolean(patch.parallelMode);
@@ -439,8 +504,10 @@ class HubStore {
       status: msg.status || 'done',
       toolHint: msg.toolHint || '',
       touchedFiles: Array.isArray(msg.touchedFiles) ? msg.touchedFiles : [],
+      artifacts: Array.isArray(msg.artifacts) ? msg.artifacts : [],
       savedImages: Array.isArray(msg.savedImages) ? msg.savedImages : [],
       attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+      execSummary: msg.execSummary || '',
       viaMcp: Boolean(msg.viaMcp),
       createdAt: msg.createdAt || Date.now(),
     };
@@ -462,4 +529,4 @@ class HubStore {
   }
 }
 
-module.exports = { HubStore, DEFAULT_WORKSPACE };
+module.exports = { HubStore, normalizeMaxHops, DEFAULT_WORKSPACE };

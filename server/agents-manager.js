@@ -135,6 +135,7 @@ class AgentsManager {
 
             // Migrate DeepSeek away from doubao-cli -> real DeepSeek Harness (dsh-headless)
             if (
+              !a.isCustom &&
               a.id === 'deepseek' &&
               ((a.args || []).join(' ').includes('doubao-cli') || a.mode !== 'dsh-headless') &&
               fresh &&
@@ -303,7 +304,10 @@ class AgentsManager {
   _publicForManage() {
     const SENSITIVE_ENV_RE = /KEY|TOKEN|SECRET|PASS|AUTH|COOKIE/i;
     return this.agents.map((a) => {
-      const copy = { ...a };
+      const copy = {
+        ...a,
+        supportsQrAuth: Boolean(a.mode === 'acp' && /codebuddy/i.test(String(a.command || ''))),
+      };
       if (copy.mode === 'openai-compat') {
         copy.apiKeyMasked = maskSecret(copy.apiKey || '');
       }

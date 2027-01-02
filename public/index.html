@@ -13,6 +13,7 @@
     <div class="titlebar-brand">
       <img src="/icons/app-icon.png" alt="AI 工作群" class="titlebar-icon" />
       <span class="titlebar-name">AI 工作群</span>
+      <span id="privacyBadge" class="privacy-badge hidden" title="当前已开启隐私/录屏脱敏模式">演示脱敏</span>
     </div>
 
     <div id="globalActiveBar" class="global-active-bar is-idle"></div>
@@ -81,6 +82,8 @@
         </div>
       </header>
 
+      <div id="collabBarHost" class="collab-bar-host hidden"></div>
+
       <div id="runningBanner" class="running-banner hidden">
         <div class="running-dot"></div>
         <span id="runningText">正在处理...</span>
@@ -88,6 +91,8 @@
       </div>
 
       <section id="messageStream" class="message-stream"></section>
+
+      <div id="guardApprovalTray" class="guard-approval-tray hidden"></div>
 
       <footer class="composer-area" id="composerArea">
         <div id="atPopup" class="at-popup hidden"></div>
@@ -122,6 +127,22 @@
                 <input type="checkbox" id="chkParallelMode" />
                 <span>并行</span>
               </label>
+              <div id="relayRoundsWrap" class="relay-rounds-ctrl hidden" title="群聊自动互相 @ 接力的最大轮数（设为「无限」时将持续协作直到不再互相 @ 或你点停止）">
+                <label for="selGroupMaxHops" class="relay-rounds-label">自动接力轮数</label>
+                <select id="selGroupMaxHops" class="relay-rounds-select">
+                  <option value="3">3</option>
+                  <option value="5">5</option>
+                  <option value="10">10</option>
+                  <option value="20">20</option>
+                  <option value="0">无限</option>
+                </select>
+              </div>
+              <div id="summarizerWrap" class="relay-rounds-ctrl hidden" title="指定唯一收口人：先等本轮评审成员全部完成，再自动唤醒收口人汇总唯一终稿">
+                <label for="selGroupSummarizer" class="relay-rounds-label">收口人</label>
+                <select id="selGroupSummarizer" class="relay-rounds-select">
+                  <option value="">不限</option>
+                </select>
+              </div>
               <button type="button" id="btnAddAttachment" class="tool-inline-btn" title="添加图片或文件（也支持直接粘贴截图或拖入）">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
                 <span>附件</span>
@@ -152,6 +173,7 @@
     </main>
 
     <aside id="topicsDrawer" class="topics-drawer hidden"></aside>
+    <aside id="previewDrawer" class="preview-drawer hidden"></aside>
   </div>
 
   <div id="modalBackdrop" class="modal-backdrop hidden">
@@ -170,6 +192,9 @@
   <script src="/browser-settings-modal.js"></script>
   <script src="/usage-modal.js"></script>
   <script src="/topics-drawer.js"></script>
+  <script src="/preview-drawer.js"></script>
+  <script src="/collab-panel.js"></script>
+  <script src="/guard-approval-card.js"></script>
   <script src="/mods-modal.js"></script>
   <script src="/chat-header-menu.js"></script>
   <script src="/external-mcp-tab.js"></script>

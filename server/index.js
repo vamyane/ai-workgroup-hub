@@ -18,6 +18,22 @@ const { UsageLedger } = require('./usage-ledger');
 const { SessionStore } = require('./session-store');
 const { ExternalController } = require('./external-controller');
 const { WorkflowModsStore, instantiateGroupFromMod } = require('./workflow-mods');
+const { ArtifactTracker, computeFileSha256_16 } = require('./artifact-tracker');
+const {
+  setCharter,
+  addDecision,
+  updateDecisionStatus,
+  deleteDecision,
+  createTask,
+  claimTask,
+  updateTask,
+  deleteTask,
+  setSummarizer,
+  addBridgedFile,
+  removeBridgedFile,
+} = require('./collab-board');
+const { resolveBridgeFile, isSensitiveFilePath } = require('./context-bridge');
+const { GuardApprovalManager } = require('./guard-approvals');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
@@ -32,6 +48,11 @@ const MIME_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 const BASE_SECURITY_HEADERS = {
@@ -179,6 +200,7 @@ function createHubServer() {
   const browserRegistry = new BrowserRegistry(dataDir);
   const usageLedger = new UsageLedger(dataDir);
   const sessionStore = new SessionStore(dataDir);
+  const artifactTracker = new ArtifactTracker(dataDir);
   const modsStore = new WorkflowModsStore(dataDir);
   const sseClients = new Set();
   const mcpToken = crypto.randomBytes(18).toString('hex');
@@ -195,10 +217,44 @@ function createHubServer() {
     }
   }
 
+  const guardApprovals = new GuardApprovalManager({
+    onPending: (info) => broadcast('guard_approval_pending', info),
+    onResolved: ({ id, decision, info }) => {
+      broadcast('guard_approval_resolved', { id, decision, info });
+      if (decision === 'allow_once' || decision === 'allow_readonly_dir' || decision === 'timeout') {
+        const label =
+          decision === 'allow_once'
+            ? `已一次性放行【${info.agentName}】访问：${info.blockedPath}`
+            : decision === 'allow_readonly_dir'
+            ? `已将 ${info.suggestedDir || info.blockedPath} 加入只读白名单并放行【${info.agentName}】`
+            : `目录守卫确认已超时，已自动拒绝【${info.agentName}】访问：${info.blockedPath}`;
+        try {
+          const msg = store.appendMessage(info.convId, {
+            role: 'system',
+            text: `🛡️ ${label}`,
+            status: 'done',
+          });
+          if (msg) broadcast('message_added', { convId: info.convId, message: msg });
+        } catch (_e) {}
+      }
+    },
+  });
+
   const pool = new RunnerPool(new Map(enabledAgents.map((a) => [a.id, a])), dataDir, {
     browserRegistry,
     onActivity: (status) => broadcast('agent_activity', status),
     getGuardMode: () => (store.state.workspaceGuardMode === 'strict' ? 'strict' : 'guide'),
+    getExtraReadOnlyDirs: () => (Array.isArray(store.state.extraReadOnlyDirs) ? store.state.extraReadOnlyDirs : []),
+    addExtraReadOnlyDir: (dir) => {
+      const next = store.addExtraReadOnlyDir(dir);
+      broadcast('agents_changed', {
+        agents: agentsManager.getPublicEnabledAgents(),
+        ...store.getPublicSnapshot(),
+      });
+      return next;
+    },
+    requestApproval: (info) => guardApprovals.requestApproval(info),
+    guardApprovals,
     sessionStore,
   });
 
@@ -208,6 +264,7 @@ function createHubServer() {
     pool,
     usageLedger,
     sessionStore,
+    artifactTracker,
     broadcast,
   });
 
@@ -254,12 +311,56 @@ function createHubServer() {
 
   function verifyUiToken(req, urlObj) {
     const hdr = String((req && req.headers && req.headers['x-hub-ui-token']) || '').trim();
-    const qs = urlObj && urlObj.pathname === '/api/events' ? String(urlObj.searchParams.get('uiToken') || '').trim() : '';
+    const allowQs =
+      urlObj &&
+      (urlObj.pathname === '/api/events' ||
+        urlObj.pathname === '/api/workspace-file' ||
+        urlObj.pathname === '/api/workspace-image');
+    const qs = allowQs ? String(urlObj.searchParams.get('uiToken') || '').trim() : '';
     const provided = hdr || qs;
     if (!provided) return false;
     const a = Buffer.from(provided, 'utf8');
     const b = Buffer.from(uiToken, 'utf8');
     return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  function resolveWorkspacePreviewPath(convId, rawPath) {
+    const input = String(rawPath || '').trim();
+    if (!input) return null;
+    const conv = store.getConversation(convId);
+    const baseDir = realpathSafe((conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir);
+    const rootDir = realpathSafe(store.state.unifiedRootDir || baseDir);
+    const realDataDir = realpathSafe(dataDir);
+    const absCandidate = realpathSafe(path.isAbsolute(input) ? input : path.resolve(baseDir, input));
+    if (isPathWithin(absCandidate, realDataDir) || isSensitiveFilePath(absCandidate)) return null;
+    const allowed =
+      isPathWithin(absCandidate, baseDir) ||
+      isPathWithin(absCandidate, rootDir);
+    if (!allowed || !fs.existsSync(absCandidate)) return null;
+    let stat;
+    try {
+      stat = fs.statSync(absCandidate);
+      if (!stat.isFile()) return null;
+    } catch (_e) {
+      return null;
+    }
+    const relPath = isPathWithin(absCandidate, baseDir)
+      ? path.relative(baseDir, absCandidate).replace(/\\/g, '/')
+      : isPathWithin(absCandidate, rootDir)
+      ? path.relative(rootDir, absCandidate).replace(/\\/g, '/')
+      : path.basename(absCandidate);
+    return { absPath: absCandidate, relPath, stat };
+  }
+
+  function classifyPreviewKind(ext) {
+    if (ext === '.md' || ext === '.markdown') return 'markdown';
+    if (ext === '.html' || ext === '.htm') return 'html';
+    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) return 'image';
+    if (['.mp4', '.webm'].includes(ext)) return 'video';
+    if (['.txt', '.json', '.js', '.mjs', '.cjs', '.ts', '.py', '.css', '.yml', '.yaml', '.csv', '.log', '.xml', '.toml'].includes(ext)) {
+      return 'text';
+    }
+    return 'binary';
   }
 
   function serveSafeFile(res, baseDir, rel, opts = {}) {
@@ -314,13 +415,11 @@ function createHubServer() {
         }
       }
 
-      // Per-session UI auth guard for all internal /api/* endpoints (<img> workspace-image excluded)
-      const isPublicImgEndpoint = pathname === '/api/workspace-image' && req.method === 'GET';
+      // Per-session UI auth guard for all internal /api/* endpoints
       const isExternalAuthEndpoint = pathname.startsWith('/api/ext/');
       const isMcpAuthEndpoint = pathname.startsWith('/api/mcp/');
       if (
         pathname.startsWith('/api/') &&
-        !isPublicImgEndpoint &&
         !isExternalAuthEndpoint &&
         !isMcpAuthEndpoint
       ) {
@@ -343,6 +442,10 @@ function createHubServer() {
       }
 
       if (req.method === 'GET' && pathname === '/api/bootstrap') {
+        await Promise.race([
+          pool.probeWebHealthPassive().catch(() => {}),
+          new Promise((r) => setTimeout(r, 1200)),
+        ]);
         const running = {};
         for (const conv of store.state.conversations) {
           const r = router.isRunning(conv.id);
@@ -355,6 +458,7 @@ function createHubServer() {
           usageSummary: usageLedger.getSummary(),
           browserState: browserRegistry.getPublicState(false),
           apiPresets: API_PROVIDER_PRESETS,
+          pendingApprovals: guardApprovals.listPending(),
           ...store.getPublicSnapshot(),
           running,
         });
@@ -514,6 +618,43 @@ function createHubServer() {
           }
           return sendJson(res, 200, router.handleMcpPost(body));
         }
+        if (req.method === 'GET' && pathname === '/api/mcp/group/tasks') {
+          const convId = urlObj.searchParams.get('convId') || '';
+          const boundConv = hdrConv || convId;
+          if (convId !== boundConv || !verifyMcpToken(hdrToken, boundConv, hdrAgent)) {
+            return sendJson(res, 403, { error: 'MCP 鉴权失败' });
+          }
+          return sendJson(res, 200, router.listTasksForMcp(convId));
+        }
+        if (req.method === 'POST' && pathname === '/api/mcp/group/tasks/claim') {
+          const body = await readJsonBody(req);
+          const convId = String(body.convId || '');
+          const agentId = String(body.agentId || '');
+          const boundConv = hdrConv || convId;
+          const boundAgent = hdrAgent || agentId;
+          if (convId !== boundConv || agentId !== boundAgent || !verifyMcpToken(hdrToken, boundConv, boundAgent)) {
+            return sendJson(res, 403, { error: 'MCP 鉴权失败' });
+          }
+          return sendJson(res, 200, router.claimTaskForMcp({ convId, agentId, taskId: body.taskId }));
+        }
+        if (req.method === 'POST' && pathname === '/api/mcp/group/tasks/update') {
+          const body = await readJsonBody(req);
+          const convId = String(body.convId || '');
+          const agentId = String(body.agentId || '');
+          const boundConv = hdrConv || convId;
+          const boundAgent = hdrAgent || agentId;
+          if (convId !== boundConv || agentId !== boundAgent || !verifyMcpToken(hdrToken, boundConv, boundAgent)) {
+            return sendJson(res, 403, { error: 'MCP 鉴权失败' });
+          }
+          return sendJson(res, 200, router.updateTaskForMcp({
+            convId,
+            agentId,
+            taskId: body.taskId,
+            status: body.status,
+            artifactPath: body.artifactPath,
+            note: body.note,
+          }));
+        }
         return sendJson(res, 403, { error: 'MCP 鉴权失败' });
       }
 
@@ -569,12 +710,33 @@ function createHubServer() {
           defaultWebMode: body.webMode,
         });
         if (!ag) return sendJson(res, 404, { error: '未找到该 AI' });
-        await pool.applyLiveSetting(agentId, { model: body.model, effort: body.effort, webMode: body.webMode });
+        const liveRes = await pool.applyLiveSetting(agentId, {
+          model: body.model,
+          effort: body.effort,
+          webMode: body.webMode,
+          cwd: body.cwd || store.state.unifiedRootDir,
+        });
+        let updatedAg = ag;
+        if (
+          liveRes &&
+          liveRes.capabilities &&
+          liveRes.capabilities.mode === 'acp' &&
+          liveRes.effectiveEffort !== undefined &&
+          liveRes.effectiveEffort !== ag.defaultEffort
+        ) {
+          updatedAg = agentsManager.updateAgentSettings(agentId, {
+            defaultEffort: liveRes.effectiveEffort,
+          }) || ag;
+        }
         broadcast('agents_changed', {
           agents: agentsManager.getPublicEnabledAgents(),
           ...store.getPublicSnapshot(),
         });
-        return sendJson(res, 200, { ok: true, agent: ag });
+        return sendJson(res, 200, {
+          ok: true,
+          agent: updatedAg,
+          capabilities: (liveRes && liveRes.capabilities) || null,
+        });
       }
 
       const authMatch = pathname.match(/^\/api\/agents\/([^/]+)\/authenticate$/);
@@ -658,6 +820,101 @@ function createHubServer() {
         return sendJson(res, 200, { ok: true, onboardingDone: true, ...snap });
       }
 
+        if (req.method === 'GET' && pathname === '/api/workspace-file-info') {
+        const convId = urlObj.searchParams.get('convId') || '';
+        const rawPath = urlObj.searchParams.get('path') || '';
+        const info = resolveWorkspacePreviewPath(convId, rawPath);
+        if (!info) return sendJson(res, 404, { error: '文件不存在或超出当前工作区范围' });
+        const ext = path.extname(info.absPath).toLowerCase();
+        const kind = classifyPreviewKind(ext);
+        let sha256_16 = '';
+        if (info.stat.size <= 150 * 1024 * 1024) {
+          try { sha256_16 = computeFileSha256_16(info.absPath); } catch (_e) {}
+        }
+        let content = '';
+        let truncated = false;
+        if (kind === 'markdown' || kind === 'text' || kind === 'html') {
+          const maxRead = 1.5 * 1024 * 1024;
+          try {
+            if (info.stat.size > maxRead) {
+              const fd = fs.openSync(info.absPath, 'r');
+              try {
+                const buf = Buffer.allocUnsafe(maxRead);
+                const bytes = fs.readSync(fd, buf, 0, maxRead, 0);
+                content = buf.subarray(0, bytes).toString('utf8');
+              } finally {
+                fs.closeSync(fd);
+              }
+              truncated = true;
+            } else {
+              content = fs.readFileSync(info.absPath, 'utf8');
+            }
+          } catch (_e) {
+            return sendJson(res, 500, { error: '读取文件内容失败' });
+          }
+        }
+        const streamUrl = `/api/workspace-file?convId=${encodeURIComponent(convId)}&path=${encodeURIComponent(info.absPath)}`;
+        return sendJson(res, 200, {
+          ok: true,
+          name: path.basename(info.absPath),
+          absPath: info.absPath,
+          relPath: info.relPath,
+          ext,
+          kind,
+          size: info.stat.size,
+          mtimeMs: info.stat.mtimeMs,
+          sha256_16,
+          content,
+          truncated,
+          streamUrl,
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/workspace-file') {
+        const secFetch = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+        if (secFetch === 'cross-site') {
+          return sendJson(res, 403, { error: '禁止跨站读取工作区文件' });
+        }
+        const convId = urlObj.searchParams.get('convId') || '';
+        const rawPath = urlObj.searchParams.get('path') || '';
+        const info = resolveWorkspacePreviewPath(convId, rawPath);
+        if (!info) {
+          res.writeHead(404, BASE_SECURITY_HEADERS);
+          res.end('Not found');
+          return;
+        }
+        const ext = path.extname(info.absPath).toLowerCase();
+        const total = info.stat.size;
+        const mime = MIME_TYPES[ext] || 'application/octet-stream';
+        const baseHeaders = {
+          ...BASE_SECURITY_HEADERS,
+          'Content-Security-Policy': 'sandbox',
+          'Content-Type': mime,
+          'Cache-Control': 'no-cache',
+          'Accept-Ranges': 'bytes',
+        };
+        const range = req.headers.range;
+        if (range && (ext === '.mp4' || ext === '.webm')) {
+          const m = String(range).match(/^bytes=(\d*)-(\d*)$/);
+          if (m) {
+            const start = m[1] ? Number(m[1]) : 0;
+            const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+            if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start && start < total) {
+              res.writeHead(206, {
+                ...baseHeaders,
+                'Content-Range': `bytes ${start}-${end}/${total}`,
+                'Content-Length': String(end - start + 1),
+              });
+              fs.createReadStream(info.absPath, { start, end }).pipe(res);
+              return;
+            }
+          }
+        }
+        res.writeHead(200, { ...baseHeaders, 'Content-Length': String(total) });
+        fs.createReadStream(info.absPath).pipe(res);
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/workspace-image') {
         const secFetch = String(req.headers['sec-fetch-site'] || '').toLowerCase();
         if (secFetch === 'cross-site') {
@@ -668,8 +925,11 @@ function createHubServer() {
         const conv = store.getConversation(convId);
         const baseDir = realpathSafe((conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir);
         const rootDir = realpathSafe(store.state.unifiedRootDir || baseDir);
+        const realDataDir = realpathSafe(dataDir);
         const candidate = realpathSafe(path.resolve(baseDir, relFile));
-        const allowed = isPathWithin(candidate, baseDir) || isPathWithin(candidate, rootDir);
+        const allowed =
+          !isPathWithin(candidate, realDataDir) &&
+          (isPathWithin(candidate, baseDir) || isPathWithin(candidate, rootDir));
         const ext = path.extname(candidate).toLowerCase();
         if (!allowed || !['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext) || !fs.existsSync(candidate)) {
           res.writeHead(404, BASE_SECURITY_HEADERS);
@@ -726,10 +986,301 @@ function createHubServer() {
         return sendJson(res, 200, { ok: true, workspaceGuardMode: mode });
       }
 
+      if (req.method === 'POST' && pathname === '/api/workspace/readonly-dirs') {
+        const body = await readJsonBody(req);
+        const dirs = store.setExtraReadOnlyDirs(body.dirs);
+        broadcast('agents_changed', {
+          agents: agentsManager.getPublicEnabledAgents(),
+          ...store.getPublicSnapshot(),
+        });
+        return sendJson(res, 200, { ok: true, extraReadOnlyDirs: dirs });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/guard-approvals') {
+        const convId = urlObj.searchParams.get('convId') || null;
+        return sendJson(res, 200, { ok: true, approvals: guardApprovals.listPending(convId) });
+      }
+
+      const approvalDecideMatch = pathname.match(/^\/api\/guard-approvals\/([^/]+)\/decide$/);
+      if (approvalDecideMatch && req.method === 'POST') {
+        const apId = decodeURIComponent(approvalDecideMatch[1]);
+        const body = await readJsonBody(req);
+        const resDec = guardApprovals.decide(apId, String(body.decision || ''));
+        if (!resDec.ok) return sendJson(res, resDec.status || 404, resDec);
+        return sendJson(res, 200, resDec);
+      }
+
+      const reauthMatch = pathname.match(/^\/api\/agents\/([^/]+)\/reauth$/);
+      if (reauthMatch && req.method === 'POST') {
+        const agentId = decodeURIComponent(reauthMatch[1]);
+        const result = await pool.reauthAgent(agentId, store.state.unifiedRootDir);
+        return sendJson(res, 200, result);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/agents/health-check') {
+        await pool.probeWebHealthPassive().catch(() => {});
+        return sendJson(res, 200, { ok: true, status: pool.getStatusSnapshot() });
+      }
+
+      // Collaboration board routes (charter, decisions, tasks, summarizer, bridged files)
+      const charterMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/collab\/charter$/);
+      if (charterMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(charterMatch[1]);
+        const conv = store.getConversation(convId);
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        setCharter(conv, body.charter);
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const decCreateMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/collab\/decisions$/);
+      if (decCreateMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(decCreateMatch[1]);
+        const conv = store.getConversation(convId);
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        const decision = addDecision(conv, { text: body.text, sourceMsgId: body.sourceMsgId });
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, decision, conversation: conv });
+      }
+
+      const decItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/collab\/decisions\/([^/]+)$/);
+      if (decItemMatch && req.method === 'POST') {
+        const conv = store.getConversation(decodeURIComponent(decItemMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        const dec = updateDecisionStatus(conv, decodeURIComponent(decItemMatch[2]), body.status);
+        if (!dec) return sendJson(res, 404, { error: '未找到该拍板记录' });
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, decision: dec, conversation: conv });
+      }
+      if (decItemMatch && req.method === 'DELETE') {
+        const conv = store.getConversation(decodeURIComponent(decItemMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        deleteDecision(conv, decodeURIComponent(decItemMatch[2]));
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const taskCreateMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/collab\/tasks$/);
+      if (taskCreateMatch && req.method === 'POST') {
+        const conv = store.getConversation(decodeURIComponent(taskCreateMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        const task = createTask(conv, body);
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, task, conversation: conv });
+      }
+
+      const taskClaimMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/collab\/tasks\/([^/]+)\/claim$/);
+      if (taskClaimMatch && req.method === 'POST') {
+        const conv = store.getConversation(decodeURIComponent(taskClaimMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        const resClaim = claimTask(conv, decodeURIComponent(taskClaimMatch[2]), {
+          ownerId: body.ownerId,
+          ownerName: body.ownerName,
+          force: Boolean(body.force),
+        });
+        if (!resClaim.ok) return sendJson(res, 409, resClaim);
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, task: resClaim.task, conversation: conv });
+      }
+
+      const taskItemMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/collab\/tasks\/([^/]+)$/);
+      if (taskItemMatch && req.method === 'POST') {
+        const conv = store.getConversation(decodeURIComponent(taskItemMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        const task = updateTask(conv, decodeURIComponent(taskItemMatch[2]), body);
+        if (!task) return sendJson(res, 404, { error: '未找到该任务卡' });
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, task, conversation: conv });
+      }
+      if (taskItemMatch && req.method === 'DELETE') {
+        const conv = store.getConversation(decodeURIComponent(taskItemMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        deleteTask(conv, decodeURIComponent(taskItemMatch[2]));
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const summarizerMatch = pathname.match(/^\/api\/groups\/([^/]+)\/summarizer$/);
+      if (summarizerMatch && req.method === 'POST') {
+        const conv = store.getConversation(decodeURIComponent(summarizerMatch[1]));
+        if (!conv || conv.type !== 'group') return sendJson(res, 404, { error: '群聊不存在' });
+        const body = await readJsonBody(req);
+        const summarizerId = setSummarizer(conv, body.summarizerId);
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, summarizerId, conversation: conv });
+      }
+
+      const approveArtMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/artifacts\/approve$/);
+      if (approveArtMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(approveArtMatch[1]);
+        const conv = store.getConversation(convId);
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        const relPath = String(body.relPath || '').trim();
+        const sha = String(body.sha256_16 || '').trim().toLowerCase();
+        if (!relPath || !sha) {
+          return sendJson(res, 400, { ok: false, error: '缺少产物路径或哈希指纹，无法批准定稿。' });
+        }
+        const latest = artifactTracker.getLatestArtifact(convId, relPath);
+        if (latest) {
+          if (sha !== String(latest.sha256_16 || '').toLowerCase()) {
+            return sendJson(res, 409, {
+              ok: false,
+              error: '该哈希对应旧版本或与当前最新版不一致，只能批准当前最新版。',
+              currentSha256_16: latest.sha256_16,
+              currentVersion: latest.version,
+            });
+          }
+          if (latest.absPath) {
+            if (!fs.existsSync(latest.absPath)) {
+              return sendJson(res, 409, {
+                ok: false,
+                error: '该产物文件在磁盘上已不存在，无法批准定稿。',
+              });
+            }
+            let diskHash = '';
+            try {
+              diskHash = computeFileSha256_16(latest.absPath);
+            } catch (_e) {}
+            if (!diskHash || diskHash.toLowerCase() !== sha) {
+              return sendJson(res, 409, {
+                ok: false,
+                error: '文件在磁盘上已被外部修改，当前指纹与请求批准的版本不一致。',
+                diskSha256_16: diskHash || '',
+                recordedSha256_16: latest.sha256_16,
+              });
+            }
+          }
+        } else {
+          const resolved = resolveWorkspacePreviewPath(convId, relPath);
+          if (!resolved) {
+            return sendJson(res, 404, { ok: false, error: '未找到对应的产物记录或文件，无法批准定稿。' });
+          }
+          let diskHash = '';
+          try {
+            diskHash = computeFileSha256_16(resolved.absPath);
+          } catch (_e) {}
+          if (!diskHash || diskHash.toLowerCase() !== sha) {
+            return sendJson(res, 409, {
+              ok: false,
+              error: '产物未被追踪且与磁盘当前文件指纹不一致，无法批准。',
+              diskSha256_16: diskHash || '',
+            });
+          }
+        }
+        const entry = artifactTracker.approveArtifact(convId, relPath, sha);
+        let updatedAny = false;
+        const normTarget = relPath.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+        for (const m of conv.messages || []) {
+          if (!Array.isArray(m.artifacts)) continue;
+          for (const a of m.artifacts) {
+            if (!a || a.supersededBy) continue;
+            const aRel = String(a.relPath || a.name || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+            const hashMatch = sha ? String(a.sha256_16 || '').toLowerCase() === sha : true;
+            if ((aRel === normTarget || String(a.absPath || '').toLowerCase() === normTarget) && hashMatch) {
+              a.status = 'approved';
+              a.approvedAt = Date.now();
+              updatedAny = true;
+            }
+          }
+        }
+        if (!entry && !updatedAny) {
+          return sendJson(res, 404, { ok: false, error: '未找到可批准的产物记录' });
+        }
+        if (updatedAny) {
+          store.save();
+          const sys = store.appendMessage(convId, {
+            role: 'system',
+            text: `✅ 已批准定稿产物：${relPath}${sha ? `（sha256:${sha.slice(0, 8)}）` : ''}`,
+            status: 'done',
+          });
+          broadcast('conv_updated', { conversation: conv });
+          if (sys) broadcast('message_added', { convId, message: sys });
+        }
+        return sendJson(res, 200, { ok: Boolean(entry || updatedAny), artifact: entry });
+      }
+
+      const bridgeFilesMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/bridge-files$/);
+      if (bridgeFilesMatch && req.method === 'POST') {
+        const conv = store.getConversation(decodeURIComponent(bridgeFilesMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        const body = await readJsonBody(req);
+        const resolved = resolveBridgeFile(conv, body.filePath, {
+          unifiedRootDir: store.state.unifiedRootDir,
+          dataDir,
+        });
+        if (!resolved) return sendJson(res, 400, { error: '文件不存在或超出允许的工作目录边界' });
+        const item = addBridgedFile(conv, resolved);
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, file: item, conversation: conv });
+      }
+
+      const bridgeFileDelMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/bridge-files\/([^/]+)$/);
+      if (bridgeFileDelMatch && req.method === 'DELETE') {
+        const conv = store.getConversation(decodeURIComponent(bridgeFileDelMatch[1]));
+        if (!conv) return sendJson(res, 404, { error: '会话不存在' });
+        removeBridgedFile(conv, decodeURIComponent(bridgeFileDelMatch[2]));
+        store.save();
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const bridgeSendMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/bridge-send$/);
+      if (bridgeSendMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(bridgeSendMatch[1]);
+        const body = await readJsonBody(req);
+        router
+          .sendBridgedFilesToWebAgents(convId, {
+            filePath: body.filePath || '',
+            agentIds: body.agentIds || null,
+            note: body.note || '',
+            bypassBudget: Boolean(body.bypassBudget),
+          })
+          .catch((err) => console.error('[bridge-send error]', err));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const retryMsgMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/messages\/([^/]+)\/retry$/);
+      if (retryMsgMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(retryMsgMatch[1]);
+        const msgId = decodeURIComponent(retryMsgMatch[2]);
+        const body = await readJsonBody(req);
+        router.retryAgentMessage(convId, msgId, { bypassBudget: Boolean(body.bypassBudget) }).catch((err) => {
+          console.error('[retryAgentMessage error]', err);
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
       if (req.method === 'POST' && pathname === '/api/theme') {
         const body = await readJsonBody(req);
         store.setTheme(body.theme);
         return sendJson(res, 200, { ok: true, theme: store.state.theme });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/preferences') {
+        const body = await readJsonBody(req);
+        const prefs = store.setPreferences({
+          sendKeyMode: body.sendKeyMode,
+          privacyMode: body.privacyMode,
+        });
+        broadcast('preferences_changed', prefs);
+        return sendJson(res, 200, { ok: true, ...prefs });
       }
 
       if (req.method === 'POST' && pathname === '/api/persona') {
@@ -788,7 +1339,15 @@ function createHubServer() {
       const stopMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/stop$/);
       if (stopMatch && req.method === 'POST') {
         const convId = decodeURIComponent(stopMatch[1]);
-        router.stopConversation(convId);
+        let body = {};
+        try {
+          body = await readJsonBody(req, 64 * 1024);
+        } catch (_e) {}
+        if (body && body.agentId) {
+          router.stopAgent(convId, String(body.agentId));
+        } else {
+          router.stopConversation(convId);
+        }
         return sendJson(res, 200, { ok: true });
       }
 
@@ -797,6 +1356,16 @@ function createHubServer() {
         const convId = decodeURIComponent(parallelMatch[1]);
         const body = await readJsonBody(req);
         const conv = store.updateGroup(convId, { parallelMode: Boolean(body.parallelMode) });
+        if (!conv) return sendJson(res, 404, { error: '未找到该群聊' });
+        broadcast('conv_updated', { conversation: conv });
+        return sendJson(res, 200, { ok: true, conversation: conv });
+      }
+
+      const maxHopsMatch = pathname.match(/^\/api\/groups\/([^/]+)\/max-hops$/);
+      if (maxHopsMatch && req.method === 'POST') {
+        const convId = decodeURIComponent(maxHopsMatch[1]);
+        const body = await readJsonBody(req);
+        const conv = store.updateGroup(convId, { maxHops: body.maxHops });
         if (!conv) return sendJson(res, 404, { error: '未找到该群聊' });
         broadcast('conv_updated', { conversation: conv });
         return sendJson(res, 200, { ok: true, conversation: conv });
@@ -841,15 +1410,15 @@ function createHubServer() {
       const attMatch = pathname.match(/^\/api\/conversations\/([^/]+)\/attachments$/);
       if (attMatch && req.method === 'POST') {
         const convId = decodeURIComponent(attMatch[1]);
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, 32 * 1024 * 1024);
         const conv = store.getConversation(convId);
         const baseDir = (conv && conv.workspaceDir) || store.state.unifiedRootDir || dataDir;
         const attDir = path.join(baseDir, '.attachments');
         if (!fs.existsSync(attDir)) fs.mkdirSync(attDir, { recursive: true });
         const rawData = String(body.dataUrl || '');
-        const m = rawData.match(/^data:([^;]+);base64,(.+)$/);
+        const m = rawData.match(/^data:([^;]*);base64,(.+)$/);
         if (!m) return sendJson(res, 400, { error: '附件格式无效' });
-        const mime = m[1];
+        const mime = m[1] || 'application/octet-stream';
         const safeName = String(body.name || 'file').replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, '_').slice(0, 60);
         const filename = `${Date.now()}_${safeName}`;
         const absPath = path.join(attDir, filename);
@@ -870,9 +1439,6 @@ function createHubServer() {
       if (msgMatch && req.method === 'POST') {
         const convId = decodeURIComponent(msgMatch[1]);
         const body = await readJsonBody(req);
-        if (router.isRunning(convId)) {
-          return sendJson(res, 409, { error: '当前对话正在执行中，可点击上方「立即停止」打断后再发。' });
-        }
         router.handleUserMessage(convId, body.text, body.attachments || [], { bypassBudget: Boolean(body.bypassBudget) }).catch((err) => {
           console.error('[handleUserMessage error]', err);
         });
@@ -883,9 +1449,6 @@ function createHubServer() {
       if (relayMatch && req.method === 'POST') {
         const convId = decodeURIComponent(relayMatch[1]);
         const body = await readJsonBody(req);
-        if (router.isRunning(convId)) {
-          return sendJson(res, 409, { error: '当前对话正在执行中，请等待完成或点击「立即停止」后再唤醒接力。' });
-        }
         let targets;
         try {
           const info = router.getRelayTargetsForMessage(convId, body.msgId);
@@ -931,6 +1494,9 @@ function createHubServer() {
     },
     dispose() {
       try {
+        guardApprovals.dispose();
+      } catch (_e) {}
+      try {
         pool.disposeAll();
       } catch (_e) {}
       try {
@@ -939,11 +1505,13 @@ function createHubServer() {
       for (const client of sseClients) {
         try {
           client.end();
+          if (typeof client.destroy === 'function') client.destroy();
         } catch (_e) {}
       }
       sseClients.clear();
       try {
         server.close();
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
       } catch (_e) {}
     },
   };

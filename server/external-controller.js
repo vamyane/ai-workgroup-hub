@@ -356,7 +356,7 @@ class ExternalController {
           memberNames: (c.members || (c.agentId ? [c.agentId] : [])).map((id) => (agentsMap.get(id) || {}).name || id),
           workspaceDir: c.workspaceDir || '',
           parallelMode: Boolean(c.parallelMode),
-          maxHops: c.maxHops || 3,
+          maxHops: c.maxHops === 0 ? 0 : (c.maxHops || 3),
           running: Boolean(this.router.isRunning(c.id)),
           messageCount: (c.messages || []).length,
         })),
@@ -406,8 +406,16 @@ class ExternalController {
       if (!conv) throw new Error(`未找到会话：${convId}`);
       const text = String(args.text || '').trim();
       if (!text) throw new Error('任务内容 text 不能为空');
-      if (this.router.isRunning(convId)) {
-        throw new Error('该会话当前正在执行任务，请先等待完成或调用 stop_conversation。');
+      if (conv.type === 'dm') {
+        if (this.router.isRunning(convId)) {
+          throw new Error('该会话当前正在执行任务，请先等待完成或调用 stop_conversation。');
+        }
+      } else {
+        const { queue } = this.router.resolveTargetAgents(conv, text);
+        const busy = this.router.getBusyAgents(convId);
+        if (queue.length > 0 && queue.every((id) => busy.has(id))) {
+          throw new Error('目标成员当前正在执行任务，请先等待完成或调用 stop_conversation。');
+        }
       }
       const prevIds = new Set((conv.messages || []).map((m) => m.id));
       const senderName = String(args.senderName || 'Muse').trim() || 'Muse';
@@ -420,12 +428,13 @@ class ExternalController {
       const convId = String(args.convId || 'group-all');
       const conv = this.store.getConversation(convId);
       if (!conv) throw new Error(`未找到会话：${convId}`);
-      if (this.router.isRunning(convId)) {
-        throw new Error('该会话当前正在执行任务，请先等待完成或调用 stop_conversation。');
-      }
       const info = this.router.getRelayTargetsForMessage(convId, args.msgId);
       if (!info.targets || info.targets.length === 0) {
         throw new Error('该消息中没有可唤醒的其他群成员。');
+      }
+      const busy = this.router.getBusyAgents(convId);
+      if (info.targets.every((id) => busy.has(id))) {
+        throw new Error('目标成员当前正在执行任务，请先等待完成或调用 stop_conversation。');
       }
       const prevIds = new Set((conv.messages || []).map((m) => m.id));
       const wait = args.wait !== false;

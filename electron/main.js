@@ -269,6 +269,37 @@ function registerIpc() {
     }
     return false;
   });
+
+  ipcMain.handle('hub:reveal-file', async (event, filePath) => {
+    if (!isTrustedSender(event)) return false;
+    if (filePath && typeof filePath === 'string' && fs.existsSync(filePath)) {
+      try {
+        const real = fs.realpathSync(filePath);
+        shell.showItemInFolder(real);
+        return true;
+      } catch (_e) {}
+    }
+    return false;
+  });
+
+  const SAFE_OPEN_EXTS = new Set([
+    '.md', '.txt', '.json', '.csv', '.png', '.jpg', '.jpeg', '.webp', '.gif',
+    '.mp4', '.webm', '.pdf', '.html', '.htm', '.docx', '.xlsx', '.pptx', '.zip',
+  ]);
+  ipcMain.handle('hub:open-file', async (event, filePath) => {
+    if (!isTrustedSender(event)) return false;
+    if (filePath && typeof filePath === 'string' && fs.existsSync(filePath)) {
+      try {
+        const real = fs.realpathSync(filePath);
+        if (!fs.statSync(real).isFile()) return false;
+        const ext = path.extname(real).toLowerCase();
+        if (!SAFE_OPEN_EXTS.has(ext)) return false;
+        await shell.openPath(real);
+        return true;
+      } catch (_e) {}
+    }
+    return false;
+  });
 }
 
 async function runQaCaptureSequence(outDir) {

@@ -118,13 +118,14 @@ async function attachFilesViaCdp(cdp, attachments) {
   if (!files.length) return false;
   try {
     await cdp.call('DOM.enable');
-    const doc = await cdp.call('DOM.getDocument', { depth: -1 });
+    const doc = await cdp.call('DOM.getDocument', { depth: -1, pierce: true });
     const rootId = doc && doc.root && doc.root.nodeId;
     if (!rootId) return false;
-    const q = await cdp.call('DOM.querySelector', { nodeId: rootId, selector: 'input[type="file"]' });
-    if (q && q.nodeId) {
-      await cdp.call('DOM.setFileInputFiles', { nodeId: q.nodeId, files });
-      await sleep(500);
+    const q = await cdp.call('DOM.querySelectorAll', { nodeId: rootId, selector: 'input[type="file"]' });
+    const nodeIds = (q && Array.isArray(q.nodeIds) && q.nodeIds) || [];
+    if (nodeIds.length > 0) {
+      await cdp.call('DOM.setFileInputFiles', { nodeId: nodeIds[nodeIds.length - 1], files });
+      await sleep(800);
       return true;
     }
   } catch (_e) {}

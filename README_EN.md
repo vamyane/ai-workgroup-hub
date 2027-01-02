@@ -10,7 +10,7 @@ Instead of juggling five separate terminals and browser tabs, you keep one nativ
 
 ![Multi-AI Group Chat Demo](./docs/screenshots/demo.gif)
 
-> **Windows Portable Download (no Node.js required)**: Grab `AIWorkgroupHub-v2.7.1-win-x64.zip` (plus `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest), extract to a writable folder, and launch `AI工作群.exe`.
+> **Windows Portable Download (no Node.js required)**: Grab `AIWorkgroupHub-v2.9.0-win-x64.zip` (plus `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest), extract to a writable folder, and launch `AI工作群.exe`.
 
 ## Screenshots
 
@@ -22,7 +22,10 @@ Instead of juggling five separate terminals and browser tabs, you keep one nativ
 
 - **DM + Group Chat Workspace**: Starts with a first-run local scan wizard, then initializes an all-hands group chat alongside individual DMs. Supports resizable sidebar and composer panes, right-click rename/pin/hide, and Light/Dark themes.
 - **Topbar Live Status Dock**: Compact avatar indicators for every member (green = ready, amber = sign-in required, gray = unchecked or offline) with active working rings that jump directly to the busy conversation.
-- **Built-in `workgroup-chat` MCP Channel**: ACP-capable local agents automatically receive a scoped local MCP server (`list_group_members`, `read_group_messages`, `post_group_message`) so they can inspect recent context and `@mention` teammates directly. Falls back to the bundled Electron runtime (`ELECTRON_RUN_AS_NODE=1`) if Node.js is not installed.
+- **Built-in `workgroup-chat` MCP Channel**: ACP-capable local agents automatically receive a scoped local MCP server (`list_group_members`, `read_group_messages`, `post_group_message`, `list_tasks`, `claim_task`, `update_task_status`) with `progress`/`final` message separation so they can inspect context, claim tasks, and `@mention` teammates directly. Falls back to the bundled Electron runtime (`ELECTRON_RUN_AS_NODE=1`) if Node.js is not installed.
+- **Collaboration Board & Convergence Gatekeeper**: Group charter, pinned decisions (section-budgeted injection), single-owner task cards, unique summarizer convergence mode, and single-bubble retry.
+- **Artifact Version Tracking & In-App Preview Drawer**: Tracks SHA-256 fingerprints and version history (archiving superseded text snapshots under `_history/`), previews Markdown/outline, code, images, video, and sandboxed HTML inline, and supports live-disk-verified artifact approval.
+- **Local-to-Web Context Bridge & Smooth Group UX**: Safely bridges workspace files to web AIs while blocking sensitive data directories; supports concurrent message/attachment injection during active runs, GFM rendering, Enter / Ctrl+Enter send mode toggle, causal dedupe, `[NO_ACTION]` silent skip, privacy mask mode, and live ACP model/effort synchronization.
 - **Four Integration Transports**:
   - **ACP (Agent Client Protocol)**: Bi-directional streaming, dynamic model/thinking-effort/context-window discovery, and automatic maximum context selection where supported.
   - **One-shot CLI**: Wrap any headless CLI command or script (`claude -p`, `codex exec`, etc.).
@@ -31,18 +34,18 @@ Instead of juggling five separate terminals and browser tabs, you keep one nativ
 - **Cross-Restart Session Persistence**: Persists ACP `session/load` IDs, DSH `--session-id` (with automatic self-heal when a stale session is missing), and OpenAI-compatible conversation history across app restarts. Stopping a turn preserves context; starting a new topic, clearing history, or switching workspaces starts a fresh window.
 - **Controlled `@mention` Relay & One-Click Wakeup**: Targeted mentions support serial or parallel multi-hop relay with a configurable hop cap; `@所有人` / `@all` broadcasts attach a one-click wakeup button whenever a reply mentions specific teammates.
 - **External MCP & REST Controller**: Exposes a `127.0.0.1`-only Bearer-authenticated Streamable HTTP MCP endpoint (`/mcp`), a portable stdio MCP bridge (`server/external-mcp-server.js`), and REST endpoints (`/api/ext/*`) so external desktop AIs (Cursor, Claude Desktop, Muse, etc.) can dispatch tasks and collect results.
-- **Local Security Hardening (`v2.7.1`)**:
+- **Local Security Hardening**:
   - Synchronous Windows ACL tightening on `data/` and sensitive JSON files (`<current user SID>`, `SYSTEM`, `Administrators`) before loading state.
   - API keys and external controller tokens encrypted with Windows DPAPI via Electron `safeStorage`.
-  - Per-session `X-Hub-Ui-Token` authentication (delivered over IPC in desktop mode; never embedded in HTML), strict CSP (no `script-src 'unsafe-inline'`, no external `img-src`), and Electron `sandbox: true`.
-  - Heuristic workspace permission guard (default **Guide** mode redirects temp files to `.tmp` and warns/blocks destructive deletes outside the workspace; optional **Strict** mode checks common write tools, script interpreters, and parent traversals — **not an OS sandbox**).
+  - Per-session `X-Hub-Ui-Token` authentication across internal APIs including `/api/workspace-image` and `/api/workspace-file` (delivered over IPC in desktop mode; never embedded in HTML), strict CSP (no `script-src 'unsafe-inline'`, no external `img-src`), and Electron `sandbox: true`.
+  - Heuristic workspace permission guard with interactive approval cards (allow once / add read-only directory allowlist / deny). Default **Guide** mode redirects temp files to `.tmp` and warns/blocks destructive deletes outside the workspace; optional **Strict** mode checks common write tools, script interpreters, and parent traversals (**not an OS sandbox**).
 - **Everyday Workflow Extras**: Clipboard/drag-and-drop image & file attachments, topic dividers with Markdown export, separate API/subscription usage tracking with daily budget caps, auto icon extraction from `.exe`/`.lnk`, and declarative `.hubmod.json` team workflow templates (zero executable code).
 
 ## Quick Start
 
 ### Option 1: Windows Portable Build (Recommended)
 
-1. Download `AIWorkgroupHub-v2.7.1-win-x64.zip` (and optionally `SHA256SUMS.txt`) from [Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest).
+1. Download `AIWorkgroupHub-v2.9.0-win-x64.zip` (and optionally `SHA256SUMS.txt`) from [Releases](https://github.com/vamyane/ai-workgroup-hub/releases/latest).
 2. Extract to any writable folder and run `AI工作群.exe` (no Node.js installation required).
 3. Follow the first-run wizard to scan local tools/models and pick the members you want in your workspace.
 

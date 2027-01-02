@@ -130,6 +130,7 @@ class BrowserRegistry {
     this.settings = this._load();
     this.cachedBrowsers = null;
     this._inFlightTabs = new Map();
+    this._convTabIds = new Map(); // `${agentId}::${tabKey}` -> tab.id
     this._spawnedPids = new Set();
   }
 
@@ -323,19 +324,52 @@ class BrowserRegistry {
     });
   }
 
-  async ensureTabForUrl(agentId, targetUrl, urlPattern, onTool) {
-    const key = `${agentId || 'default'}::${targetUrl}`;
+  releaseConvTab(agentId, tabKey) {
+    if (!tabKey) return;
+    this._convTabIds.delete(`${agentId || 'default'}::${tabKey}`);
+  }
+
+  closeTab(port, tabId) {
+    if (!port || !tabId) return Promise.resolve(false);
+    for (const [k, id] of [...this._convTabIds.entries()]) {
+      if (id === tabId) this._convTabIds.delete(k);
+    }
+    return new Promise((resolve) => {
+      const req = http.request(
+        `http://127.0.0.1:${port}/json/close/${encodeURIComponent(tabId)}`,
+        { method: 'GET' },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode >= 200 && res.statusCode < 300));
+        }
+      );
+      req.on('error', () => resolve(false));
+      req.setTimeout(2500, () => {
+        req.destroy();
+        resolve(false);
+      });
+      req.end();
+    });
+  }
+
+  async ensureTabForUrl(agentId, targetUrl, urlPattern, onTool, opts = {}) {
+    const tabKey = opts && opts.tabKey ? String(opts.tabKey) : '';
+    const key = `${agentId || 'default'}::${tabKey}::${targetUrl}`;
     if (this._inFlightTabs.has(key)) {
       return await this._inFlightTabs.get(key);
     }
-    const p = this._ensureTabForUrlInner(agentId, targetUrl, urlPattern, onTool).finally(() => {
+    const p = this._ensureTabForUrlInner(agentId, targetUrl, urlPattern, onTool, opts).finally(() => {
       this._inFlightTabs.delete(key);
     });
     this._inFlightTabs.set(key, p);
     return await p;
   }
 
-  async _ensureTabForUrlInner(agentId, targetUrl, urlPattern, onTool) {
+  async _ensureTabForUrlInner(agentId, targetUrl, urlPattern, onTool, opts = {}) {
+    const tabKey = opts && opts.tabKey ? String(opts.tabKey) : '';
+    const agentPrefix = `${agentId || 'default'}::`;
+    const mapKey = tabKey ? `${agentPrefix}${tabKey}` : '';
+
     const browser = this.resolveBrowserForAgent(agentId);
     if (!browser) {
       throw new Error('未找到可用的 Chromium 内核浏览器（豆包浏览器 / Edge / Chrome）。');
@@ -344,6 +378,36 @@ class BrowserRegistry {
     const tryFindOnPort = async (port, allowCreate) => {
       const list = await this.isPortAlive(port);
       if (!list) return null;
+      if (tabKey) {
+        const mappedId = this._convTabIds.get(mapKey);
+        if (mappedId) {
+          const mappedHit = list.find(
+            (t) => t.type === 'page' && t.id === mappedId && t.webSocketDebuggerUrl && urlPattern.test(t.url || '')
+          );
+          if (mappedHit) return { port, tab: mappedHit, justOpened: false, browser };
+        }
+        const claimedIds = new Set();
+        for (const [k, id] of this._convTabIds.entries()) {
+          if (k.startsWith(agentPrefix) && k !== mapKey && id) claimedIds.add(id);
+        }
+        const unclaimedHit = list.find(
+          (t) => t.type === 'page' && t.webSocketDebuggerUrl && urlPattern.test(t.url || '') && !claimedIds.has(t.id)
+        );
+        if (unclaimedHit) {
+          this._convTabIds.set(mapKey, unclaimedHit.id);
+          return { port, tab: unclaimedHit, justOpened: false, browser };
+        }
+        if (allowCreate) {
+          const created =
+            (await getJsonLocal(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(targetUrl)}`, 2500, 'PUT')) ||
+            (await getJsonLocal(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(targetUrl)}`, 2500, 'GET'));
+          if (created && created.webSocketDebuggerUrl) {
+            this._convTabIds.set(mapKey, created.id);
+            return { port, tab: created, justOpened: true, browser };
+          }
+        }
+        return null;
+      }
       const hit = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl && urlPattern.test(t.url || ''));
       if (hit) return { port, tab: hit, justOpened: false, browser };
       if (allowCreate) {

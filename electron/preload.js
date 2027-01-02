@@ -12,4 +12,6 @@ contextBridge.exposeInMainWorld('desktopBridge', {
   pickIconFile: () => ipcRenderer.invoke('hub:pick-icon'),
   pickAppForIcon: () => ipcRenderer.invoke('hub:pick-app-icon'),
   openFolder: (dirPath) => ipcRenderer.invoke('hub:open-folder', dirPath),
+  revealInFolder: (filePath) => ipcRenderer.invoke('hub:reveal-file', filePath),
+  openFileExternal: (filePath) => ipcRenderer.invoke('hub:open-file', filePath),
 });

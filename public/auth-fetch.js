@@ -36,6 +36,12 @@
     return new EventSource(`/api/events${qs}`);
   };
 
+  window.withHubUiToken = function (url) {
+    if (!url || !token) return String(url || '');
+    const sep = String(url).includes('?') ? '&' : '?';
+    return `${url}${sep}uiToken=${encodeURIComponent(token)}`;
+  };
+
   const origFetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
     let urlStr = '';

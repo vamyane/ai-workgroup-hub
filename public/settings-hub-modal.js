@@ -56,6 +56,9 @@
     const theme = (opts.getTheme && opts.getTheme()) || 'light';
     const rootDir = (opts.getUnifiedRoot && opts.getUnifiedRoot()) || '';
     const guardMode = (opts.getGuardMode && opts.getGuardMode()) === 'strict' ? 'strict' : 'guide';
+    const extraRoDirs = (opts.getExtraReadOnlyDirs && opts.getExtraReadOnlyDirs()) || [];
+    const sendKeyMode = (opts.getSendKeyMode && opts.getSendKeyMode()) === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
+    const privacyMode = Boolean(opts.getPrivacyMode && opts.getPrivacyMode());
     const hasPicker = Boolean(window.desktopBridge && window.desktopBridge.pickDirectory);
 
     container.innerHTML = `
@@ -98,6 +101,39 @@
               <span><strong>严格权限提醒（启发式）</strong>：在 ACP 权限申请阶段检查常见写操作与越界路径并提醒/拦截；不是操作系统沙箱，自治 CLI 工具仍按自身策略运行</span>
             </label>
           </div>
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border-line)">
+            <div style="font-size:12.5px;font-weight:600;margin-bottom:4px">额外只读白名单目录</div>
+            <p class="form-hint" style="margin-bottom:8px">严格模式下仍允许 AI 只读查看这些目录（如桌面或参考仓库），但越界写入与删除依然会拦截或弹确认卡。</p>
+            <div id="hubRoDirsList" class="ro-dirs-chips"></div>
+            <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+              <input id="inpHubRoDir" class="form-input" style="flex:1" type="text" placeholder="例如：D:\\参考仓库 或 C:\\Users\\你的名字\\Desktop" />
+              <button type="button" id="btnHubPickRoDir" class="ghost-btn ${hasPicker ? '' : 'hidden'}">浏览...</button>
+              <button type="button" id="btnHubAddRoDir" class="ghost-btn">添加只读目录</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <div class="settings-card-title">发送快捷键</div>
+          <div class="onboard-radio-row">
+            <label class="onboard-radio">
+              <input type="radio" name="hubSendKeyMode" value="enter" ${sendKeyMode === 'enter' ? 'checked' : ''} />
+              <span><strong>Enter 发送，Shift + Enter 换行</strong>（默认）</span>
+            </label>
+            <label class="onboard-radio">
+              <input type="radio" name="hubSendKeyMode" value="ctrl_enter" ${sendKeyMode === 'ctrl_enter' ? 'checked' : ''} />
+              <span><strong>Ctrl + Enter 发送，Enter 直接换行</strong>（微信习惯）</span>
+            </label>
+          </div>
+          <p class="form-hint" style="margin-top:6px">在 @ 成员弹窗展开时，Enter 键只会确认选中成员，不会误发半句话。</p>
+        </div>
+
+        <div class="settings-card">
+          <div class="settings-card-title">隐私与录屏脱敏模式</div>
+          <label class="onboard-radio" style="cursor:pointer">
+            <input type="checkbox" id="chkHubPrivacyMode" ${privacyMode ? 'checked' : ''} />
+            <span><strong>开启隐私脱敏遮罩</strong>：隐藏本地回环地址、路径、扫码登录按钮与「支持作者」页面，适合录屏与截图分享</span>
+          </label>
         </div>
 
         <div class="settings-card">
@@ -131,6 +167,62 @@
       });
     }
 
+    let roDirs = Array.isArray(extraRoDirs) ? [...extraRoDirs] : [];
+    const roListEl = container.querySelector('#hubRoDirsList');
+    const renderRoDirs = () => {
+      if (!roListEl) return;
+      if (!roDirs.length) {
+        roListEl.innerHTML = '<span class="form-hint">暂未配置额外只读目录</span>';
+        return;
+      }
+      roListEl.innerHTML = roDirs
+        .map(
+          (d, idx) =>
+            `<span class="ro-dir-chip"><span title="${escapeHtml(d)}">${escapeHtml(d)}</span><button type="button" class="ro-dir-del" data-ro-idx="${idx}" title="移除">×</button></span>`
+        )
+        .join('');
+      roListEl.querySelectorAll('[data-ro-idx]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const i = Number(btn.getAttribute('data-ro-idx'));
+          const next = roDirs.filter((_, idx) => idx !== i);
+          try {
+            const res = await apiJson('/api/workspace/readonly-dirs', 'POST', { dirs: next });
+            roDirs = res.extraReadOnlyDirs || next;
+            renderRoDirs();
+            if (opts.onChanged) await opts.onChanged();
+          } catch (err) {
+            alert(err.message);
+          }
+        });
+      });
+    };
+    renderRoDirs();
+
+    const pickRoBtn = container.querySelector('#btnHubPickRoDir');
+    if (pickRoBtn && hasPicker) {
+      pickRoBtn.addEventListener('click', async () => {
+        const picked = await window.desktopBridge.pickDirectory('');
+        if (picked) container.querySelector('#inpHubRoDir').value = picked;
+      });
+    }
+    const addRoBtn = container.querySelector('#btnHubAddRoDir');
+    if (addRoBtn) {
+      addRoBtn.addEventListener('click', async () => {
+        const inp = container.querySelector('#inpHubRoDir');
+        const val = inp ? inp.value.trim() : '';
+        if (!val) return;
+        try {
+          const res = await apiJson('/api/workspace/readonly-dirs', 'POST', { dirs: [...roDirs, val] });
+          roDirs = res.extraReadOnlyDirs || [...roDirs, val];
+          inp.value = '';
+          renderRoDirs();
+          if (opts.onChanged) await opts.onChanged();
+        } catch (err) {
+          alert(err.message);
+        }
+      });
+    }
+
     container.querySelectorAll('input[name="hubGuardMode"]').forEach((radio) => {
       radio.addEventListener('change', async () => {
         if (!radio.checked) return;
@@ -138,6 +230,23 @@
         if (opts.onChanged) await opts.onChanged();
       });
     });
+
+    container.querySelectorAll('input[name="hubSendKeyMode"]').forEach((radio) => {
+      radio.addEventListener('change', async () => {
+        if (!radio.checked) return;
+        if (opts.onSetPreferences) await opts.onSetPreferences({ sendKeyMode: radio.value });
+      });
+    });
+
+    const chkPrivacy = container.querySelector('#chkHubPrivacyMode');
+    if (chkPrivacy) {
+      chkPrivacy.addEventListener('change', async () => {
+        const nextPrivacy = chkPrivacy.checked;
+        if (opts.onSetPreferences) await opts.onSetPreferences({ privacyMode: nextPrivacy });
+        const sponsorBtn = box.querySelector('[data-hub-tab="sponsor"]');
+        if (sponsorBtn) sponsorBtn.classList.toggle('hidden', nextPrivacy);
+      });
+    }
 
     container.querySelector('#btnHubSaveRoot').addEventListener('click', async (e) => {
       const val = container.querySelector('#inpHubUnifiedRoot').value.trim();
@@ -280,7 +389,7 @@
           <div class="settings-nav-title">设置</div>
           <nav class="settings-nav-list">
             ${TABS.map(
-              (t) => `<button type="button" class="settings-nav-item ${t.id === startTab ? 'active' : ''}" data-hub-tab="${t.id}">
+              (t) => `<button type="button" class="settings-nav-item ${t.id === startTab ? 'active' : ''} ${t.id === 'sponsor' && opts.getPrivacyMode && opts.getPrivacyMode() ? 'hidden' : ''}" data-hub-tab="${t.id}">
                 <span class="settings-nav-icon">${t.icon}</span>
                 <span>${escapeHtml(t.label)}</span>
               </button>`

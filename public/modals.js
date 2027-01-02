@@ -27,7 +27,6 @@
     const currentRule = isEdit
       ? group.groupRule || ''
       : '需要谁配合就在回复里 @对方名字；任务完成后直接向老板汇报，不要无效客套。';
-    const currentHops = isEdit ? group.maxHops || 3 : 3;
     const currentName = isEdit ? group.name : '新项目工作群';
     const currentWs = isEdit ? group.workspaceDir : defaultWorkspace;
 
@@ -84,15 +83,6 @@
             <button type="button" id="btnPresetStrict" class="ghost-btn btn-sm">一键填入「写代码+独立挑刺」设定</button>
           </div>
           <textarea id="inpGroupRule" class="form-textarea" rows="3">${escapeHtml(currentRule)}</textarea>
-        </div>
-
-        <div class="form-field">
-          <label class="form-label" for="selMaxHops">单次最多自动互相 @ 接力几棒？（防烧额度保护）</label>
-          <select id="selMaxHops" class="form-select">
-            ${[2, 3, 4, 5]
-              .map((n) => `<option value="${n}" ${n === currentHops ? 'selected' : ''}>最多自动接力 ${n} 棒后停下汇报</option>`)
-              .join('')}
-          </select>
         </div>
       </div>
 
@@ -154,7 +144,6 @@
         members,
         leaderId: selLeader.value,
         groupRule: inpRule.value.trim(),
-        maxHops: Number(document.getElementById('selMaxHops').value) || 3,
         workspaceDir: currentWs,
       };
       closeModal();
@@ -352,6 +341,26 @@
         });
       }
 
+      const renderEffortDropdown = (selEl, capsObj, agObj, hide) => {
+        if (capsObj && capsObj.efforts && capsObj.efforts.length > 0) {
+          const validEffIds = new Set(capsObj.efforts.map((ef) => ef.id));
+          const selectedEff = validEffIds.has(agObj.defaultEffort)
+            ? agObj.defaultEffort
+            : (capsObj.currentEffort || capsObj.efforts[0].id);
+          selEl.innerHTML = capsObj.efforts
+            .map(
+              (ef) =>
+                `<option value="${escapeHtml(ef.id)}" ${ef.id === selectedEff ? 'selected' : ''}>${escapeHtml(ef.name || effLabels[ef.id] || ef.id)}</option>`
+            )
+            .join('');
+          selEl.value = selectedEff;
+          selEl.classList.toggle('hidden', Boolean(hide));
+        } else {
+          selEl.innerHTML = '';
+          selEl.classList.add('hidden');
+        }
+      };
+
       if (caps.models && caps.models.length > 0) {
         const validIds = new Set(caps.models.map((m) => m.id));
         const desired = a.defaultModel || '';
@@ -367,7 +376,15 @@
           const val = selM.value;
           if (val === undefined) return;
           a.defaultModel = val;
-          if (onChangeSetting) await onChangeSetting(a.id, { model: val });
+          const res = onChangeSetting ? await onChangeSetting(a.id, { model: val }) : null;
+          if (res && res.agent && res.agent.defaultEffort !== undefined) {
+            a.defaultEffort = res.agent.defaultEffort;
+          }
+          if (res && res.capabilities) {
+            caps = res.capabilities;
+            const hide = caps.mode === 'gemini-web' && activeWebMode === 'task';
+            renderEffortDropdown(selE, caps, a, hide);
+          }
           markSynced(a.id);
         });
       } else if (caps.mode === 'gemini-web') {
@@ -379,24 +396,22 @@
       }
 
       const hideThinking = caps.mode === 'gemini-web' && activeWebMode === 'task';
-      if (caps.efforts && caps.efforts.length > 0) {
-        const validEffIds = new Set(caps.efforts.map((ef) => ef.id));
-        const selectedEff = validEffIds.has(a.defaultEffort) ? a.defaultEffort : (caps.currentEffort || caps.efforts[0].id);
-        selE.innerHTML = caps.efforts
-          .map(
-            (ef) =>
-              `<option value="${escapeHtml(ef.id)}" ${ef.id === selectedEff ? 'selected' : ''}>${escapeHtml(ef.name || effLabels[ef.id] || ef.id)}</option>`
-          )
-          .join('');
-        selE.classList.toggle('hidden', hideThinking);
-        selE.addEventListener('change', async () => {
-          const val = selE.value;
-          if (val === undefined) return;
-          a.defaultEffort = val;
-          if (onChangeSetting) await onChangeSetting(a.id, { effort: val });
-          markSynced(a.id);
-        });
-      }
+      renderEffortDropdown(selE, caps, a, hideThinking);
+      selE.addEventListener('change', async () => {
+        const val = selE.value;
+        if (!val) return;
+        a.defaultEffort = val;
+        const res = onChangeSetting ? await onChangeSetting(a.id, { effort: val }) : null;
+        if (res && res.agent && res.agent.defaultEffort !== undefined) {
+          a.defaultEffort = res.agent.defaultEffort;
+        }
+        if (res && res.capabilities) {
+          caps = res.capabilities;
+          const hide = caps.mode === 'gemini-web' && activeWebMode === 'task';
+          renderEffortDropdown(selE, caps, a, hide);
+        }
+        markSynced(a.id);
+      });
     });
   }
 

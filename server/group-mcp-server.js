@@ -111,8 +111,62 @@ const TOOLS = [
           type: 'string',
           description: '要发送到群聊中的正文内容',
         },
+        kind: {
+          type: 'string',
+          enum: ['final', 'progress'],
+          description: '默认 final（正式群发言）；阶段性进度汇报请传 progress，避免在群里重复刷屏',
+        },
       },
       required: ['text'],
+    },
+  },
+  {
+    name: 'list_tasks',
+    description: '获取当前工作群的协作任务卡列表（含认领人、状态、产物路径）。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'claim_task',
+    description: '认领一张未被其他成员占用的任务卡，避免多人重复作业。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: {
+          type: 'string',
+          description: '要认领的任务卡 ID（例如 tsk-xxxx）',
+        },
+      },
+      required: ['taskId'],
+    },
+  },
+  {
+    name: 'update_task_status',
+    description: '更新任务卡状态（进行中/复核中/已完成）或登记产出路径。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: {
+          type: 'string',
+          description: '任务卡 ID',
+        },
+        status: {
+          type: 'string',
+          enum: ['open', 'claimed', 'reviewing', 'done'],
+          description: '新状态',
+        },
+        artifactPath: {
+          type: 'string',
+          description: '可选，最新产出文件路径',
+        },
+        note: {
+          type: 'string',
+          description: '可选，简短进度备注',
+        },
+      },
+      required: ['taskId', 'status'],
     },
   },
 ];
@@ -179,23 +233,51 @@ async function handleRpc(msg) {
           'GET',
           `/api/mcp/group/messages?convId=${encodeURIComponent(CONV_ID)}&limit=${limit}`
         );
-        const text = (data.messages || [])
-          .map((m) => `${m.sender}：${m.text}`)
+        const sections = [];
+        if (data.charter && String(data.charter).trim()) {
+          sections.push(`【群公约（始终生效）】\n${String(data.charter).trim()}`);
+        }
+        if (Array.isArray(data.decisions) && data.decisions.length > 0) {
+          const decLines = data.decisions.map((d) =>
+            d.status === 'withdrawn' ? `- [已撤回/作废] ${d.text}` : `- ${d.text}`
+          );
+          sections.push(`【已拍板结论】\n${decLines.join('\n')}`);
+        }
+        if (Array.isArray(data.tasks) && data.tasks.length > 0) {
+          const tLines = data.tasks.map((t) =>
+            `- [#${t.id}][${t.status}] ${t.title}${t.ownerName ? ` | 负责人:${t.ownerName}` : ''}${t.artifactPath ? ` | 产物:${t.artifactPath}` : ''}`
+          );
+          sections.push(`【当前任务卡】\n${tLines.join('\n')}`);
+        }
+        if (Array.isArray(data.busyMembers) && data.busyMembers.length > 0) {
+          sections.push(`【当前正在忙碌的成员】${data.busyMembers.join('、')}（可能正在写入文件，验收前请留意）`);
+        }
+        if (Array.isArray(data.latestArtifacts) && data.latestArtifacts.length > 0) {
+          const artLines = data.latestArtifacts.map(
+            (a) => `- ${a.relPath} (v${a.version}${a.status === 'approved' ? '·已批准' : ''} | sha256:${a.sha256_16} | ${a.size}B | ${a.agentName})`
+          );
+          sections.push(`【本群最新产物指纹】\n${artLines.join('\n')}`);
+        }
+        const msgText = (data.messages || [])
+          .map((m) => `[${m.timeStr || ''} #${m.id || ''}] ${m.sender}：${m.text}`)
           .join('\n');
+        sections.push(msgText || '（暂无消息）');
         return sendResponse({
           jsonrpc: '2.0',
           id,
-          result: { content: [{ type: 'text', text: text || '（暂无消息）' }] },
+          result: { content: [{ type: 'text', text: sections.join('\n\n') }] },
         });
       }
 
       if (name === 'post_group_message') {
         const text = String(args.text || '').trim();
         if (!text) throw new Error('消息内容不能为空');
+        const kind = args.kind === 'progress' ? 'progress' : 'final';
         const data = await callHub('POST', '/api/mcp/group/post', {
           convId: CONV_ID,
           agentId: AGENT_ID,
           text,
+          kind,
         });
         return sendResponse({
           jsonrpc: '2.0',
@@ -207,6 +289,66 @@ async function handleRpc(msg) {
                 text: `已发送到群聊（messageId: ${data.messageId || 'ok'}）`,
               },
             ],
+          },
+        });
+      }
+
+      if (name === 'list_tasks') {
+        const data = await callHub(
+          'GET',
+          `/api/mcp/group/tasks?convId=${encodeURIComponent(CONV_ID)}`
+        );
+        const list = Array.isArray(data.tasks) ? data.tasks : [];
+        const text = list.length
+          ? list
+              .map(
+                (t) =>
+                  `- [#${t.id}][${t.status}] ${t.title}${t.ownerName ? ` | 负责人: ${t.ownerName}` : ' | 待认领'}${t.artifactPath ? ` | 产物: ${t.artifactPath}` : ''}`
+              )
+              .join('\n')
+          : '（当前暂无任务卡）';
+        return sendResponse({
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text }] },
+        });
+      }
+
+      if (name === 'claim_task') {
+        const taskId = String(args.taskId || '').trim();
+        if (!taskId) throw new Error('缺少 taskId');
+        const data = await callHub('POST', '/api/mcp/group/tasks/claim', {
+          convId: CONV_ID,
+          agentId: AGENT_ID,
+          taskId,
+        });
+        return sendResponse({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: data.ok ? `已成功认领任务 ${taskId}（${data.task.title}）` : data.error }],
+            isError: !data.ok,
+          },
+        });
+      }
+
+      if (name === 'update_task_status') {
+        const taskId = String(args.taskId || '').trim();
+        const status = String(args.status || '').trim();
+        if (!taskId || !status) throw new Error('缺少 taskId 或 status');
+        const data = await callHub('POST', '/api/mcp/group/tasks/update', {
+          convId: CONV_ID,
+          agentId: AGENT_ID,
+          taskId,
+          status,
+          artifactPath: args.artifactPath,
+          note: args.note,
+        });
+        return sendResponse({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: `任务 ${taskId} 状态已更新为 ${data.task ? data.task.status : status}` }],
           },
         });
       }

@@ -113,6 +113,15 @@ function abortAllDsh() {
   }
 }
 
+function abortDshAgent(convId, agentId) {
+  const key = `${convId}::${agentId}`;
+  const proc = activeProcs.get(key);
+  if (proc) {
+    killProc(proc);
+    activeProcs.delete(key);
+  }
+}
+
 function abortDshConversation(convId) {
   const prefix = `${convId}::`;
   for (const [key, proc] of activeProcs.entries()) {
@@ -543,6 +552,7 @@ async function runDshTurn({
 module.exports = {
   runDshTurn,
   getDshCapabilities,
+  abortDshAgent,
   abortDshConversation,
   abortAllDsh,
   resetDshConversation,

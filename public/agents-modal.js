@@ -86,10 +86,10 @@
               <span class="proto-tag">${modeLabel(a.mode)}</span>
               ${a.enabled === false ? '<span class="proto-tag muted">已隐藏</span>' : ''}
             </div>
-            <div class="agent-manage-sub" title="${escapeHtml(a.webUrl || a.baseUrl || a.command || '')}">${escapeHtml(friendlySub(a))}</div>
+            <div class="agent-manage-sub privacy-sensitive" title="${escapeHtml(a.webUrl || a.baseUrl || a.command || '')}">${escapeHtml(friendlySub(a))}</div>
           </div>
           <div class="agent-manage-btns">
-            ${a.id === 'workbuddy' ? `<button type="button" class="primary-btn btn-sm" data-auth-id="${escapeHtml(a.id)}" title="微信扫码登录 WorkBuddy">扫码登录</button>` : ''}
+            ${a.supportsQrAuth ? `<button type="button" class="primary-btn btn-sm" data-auth-id="${escapeHtml(a.id)}" title="扫码登录">扫码登录</button>` : ''}
             <button type="button" class="ghost-btn btn-sm" data-clone-id="${escapeHtml(a.id)}" title="复制一份分身">克隆</button>
             <button type="button" class="ghost-btn btn-sm" data-toggle-id="${escapeHtml(a.id)}">${a.enabled === false ? '启用' : '隐藏'}</button>
             <button type="button" class="ghost-btn btn-sm" data-edit-id="${escapeHtml(a.id)}">编辑</button>
